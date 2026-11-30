@@ -7146,6 +7146,15 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
     const filtered = renderTree(React.createElement(panels.Settings));
     assert.ok(findById(filtered, expectedId), `Expected query "${q}" to match ${expectedId}`);
   }
+
+  // 7. Vertical enhance instructions field uses .pt-enhance-meta (never .pt-bubble-meta with flex-basis:220px)
+  opts = { ...opts, betaPromptEnhance: true };
+  searchInput.props.onChange({ target: { value: '提示词增强' } });
+  const enhanceTree = renderTree(React.createElement(panels.Settings));
+  const instrRow = findById(enhanceTree, 'agy-setting-row-betaPromptEnhanceInstructions');
+  assert.ok(instrRow, 'Expected betaPromptEnhanceInstructions row when betaPromptEnhance is enabled');
+  assert.ok(findAll(instrRow, n => n.props?.className === 'pt-enhance-meta').length === 1);
+  assert.equal(findAll(instrRow, n => n.props?.className === 'pt-bubble-meta').length, 0);
   panels.dispose();
 });
 
