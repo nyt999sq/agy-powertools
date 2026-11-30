@@ -13,6 +13,9 @@ try{
   else{
     console.log(`已安装 Agy Powertools ${result.version}`);
     console.log('请重新打开 Antigravity，安装过程中没有关闭客户端。');
+    if(result.sidecarNodeWarning){
+      console.log(`警告：${result.sidecarNodeWarning}`);
+    }
     if(process.platform==='darwin'){
       if(result.removedLegacyMacApps?.length){
         console.log('已自动清理旧版冗余启动器 Antigravity (Powertools).app。');

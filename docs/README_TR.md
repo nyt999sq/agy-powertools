@@ -215,6 +215,31 @@ Her ayar **Powertools -> Ayarlar** altında canlı olarak uygulanır ve otomatik
 <a id="surum-notlari"></a>
 ## Sürüm Notları
 
+### v2.19.0
+
+**Yeni Özellikler**
+- `overview` Genel Bakış'a proje/çalışma alanı kullanım halka grafiği ile Tokenlar, İstekler ve Maliyet arasında geçiş yapılabilen 28 yuvalı etkinlik ısı haritası listesi eklendi (PR #167, teşekkürler `@hankexu`)
+- `ssh` Linux SSH pencerelerinde uzak çoklu hesap kimlik bilgileri için şifreli yedekleme, yeniden bağlantılı hesap değiştirme ve istek aralığına göre kullanım ilişkilendirmesi desteklendi (#170 / PR #171, teşekkürler `@qimengdunjia`)
+- `sidebar` Kenar çubuğundaki sabitlenmiş "Çalışıyor" izleme grubuna okunmamış sohbetleri isteğe bağlı koruma, sürükleme veya klavyeyle yükseklik ayarı ve üzerine gelince yanıt önizlemesi eklendi (#165 / PR #172, teşekkürler `@FlowerOfFire`, `@openai0229`)
+- `translate` Gelişmiş bölümüne mevcut veya kullanıcının düzenlediği başlıkları ezmeden yeni sohbet başlıklarını yerel API ile yeniden adlandıran isteğe bağlı otomatik çeviri eklendi (PR #175, teşekkürler `@everlst`)
+- `auto-allow` İstatistik ve Sohbet bölümüne yapılandırılabilir kapsam ve yalnızca Turbo modu kısıtlamasıyla varsayılan olarak kapalı izin istemlerini otomatik onaylama özelliği eklendi (PR #166, teşekkürler `@shusfun`)
+- `windows` TUN'suz proxy ayarlarına soğuk başlangıçta yeniden başlatmaya gerek kalmadan proxy ve hata ayıklama bayraklarını uygulayan tek adımlı Windows masaüstü doğrudan başlatma kısayolu eklendi (#168, teşekkürler `@wuyi-levard`)
+- `ui` Dar pencere düzenleri, yönlü sekme içerik geçişleri, birleşik açılır kart kapanış animasyonu ve sabitlenen filtre çubukları iyileştirildi (PR #162, teşekkürler `@ChouChiu`)
+
+**Hata Düzeltmeleri**
+- `subagent` Sabitlenmiş alt ajan paneli yalın başlık çubuğu ve ortalanmış 680px sütunla yerel stile hizalandı; üst çubuktaki gereksiz "Alt Ajanlar" sekmesi kaldırıldı
+- `subagent` Canlı Codex rollout `last_token_usage` ve `model_context_window` değerlerini okuyup ayrılmış Anthropic önbellek tokenlarını toplayarak alt ajan bağlam penceresi telemetrisi düzeltildi
+- `subagent` Ayrıştırılmış arka plan yürütmesi, `waitOnly` devam ettirme ve etkinlik kesintisi gözetleyicisiyle uzun süren harici alt ajanların 3 dakikalık MCP sınırında iptal olması önlendi
+- `quota` Yeni giriş yapılan ve önceden kullanılmış hesaplardaki düşük kota tahmini düzeltildi: uzak kullanım farkı işaretleri 16 kontrol noktasının ötesinde saklandı, ilk örnek algılaması esnetildi ve doğrulanmış yerel artış dilimlerine öncelik verildi
+- `accounts` 3'ten fazla hesap kaydedildiğinde kenar çubuğu hesap açılır penceresi satırlarının sıkışıp üst üste binmesi önlendi (#173, teşekkürler `@onekuta`)
+- `tooltip` İmleç hedeften veya pencereden ayrıldığında tur alt bilgi araç ipuçlarının her zaman kapanması sağlandı (#169, teşekkürler `@Hibioru421`)
+- `motion` İşletim sisteminde azaltılmış hareket açık olsa bile kullanıcının açıkça etkinleştirdiği giriş kutusu ve kenar çubuğu ışın animasyonlarının oynatılması sağlandı (#174, teşekkürler `@YttriumWillow`)
+- `windows` ASCII olmayan kullanıcı adları Antigravity'nin `agy-node.cmd` dosyasını bozduğunda kurulu `sidecar.json` dosyasının yerel ASCII yolundaki `node.exe` dosyasına otomatik yönlendirilmesi sağlandı (#138, teşekkürler `@xyjddd`)
+
+**Performans**
+- `motion` Pencere gizliyken veya odak dışındayken giriş kutusu çalışma ışını ve 3B ilerleme küresi çizimi otomatik olarak duraklatıldı (PR #162)
+- `sidebar` Üzerine gelince yanıt önizlemesi için tüm `document.body` alt ağacı yerine daraltılmış DOM gözlem kapsamı kullanıldı
+
 ### v2.18.0
 - **Alt Ajanlar (Powertools) (Beta, varsayılan kapalı)**: Yerel depo okuma/yazma, test ve inceleme görevlerini resmi MCP (`agy-powertools_external`) ve aşamalı Skill üzerinden yerel OpenAI Codex'e (bağımsız `codex` CLI ile Windows Store / macOS `Codex Desktop` gömülü ikililerini otomatik algılar; büyük/küçük harfi koruyan dinamik model keşfi ve model başına akıl yürütme düzeyi sunar) veya 4 protokollü özel sağlayıcılara devreder; sıfır `PreInvocation` kanca yüküyle çalışır.
 - **Yerel sabitlenebilir yan panel, sekmeler ve tam ekran çalışma alanı**: Genel Bakış'a bağlam halkaları ve tam model etiketleriyle kompakt `32px` tek satırlık `Alt Ajanlar (Powertools)` bölümü ekler; tıklandığında yerel yardımcı panel sekme çubuğuyla bütünleşik sabitlenmiş görünümü açar veya düşünme süreci, araç çağrıları, `+X -Y` dosya farkları, bağlam/hız açılır pencereleri, çok turlu devam mesajları ve kopyalanabilir Codex terminal devam komutları için yerel Markdown, daraltılabilir bloklar ve kullanıcı balonlarını yeniden kullanan tam ekran çalışma alanına genişler.

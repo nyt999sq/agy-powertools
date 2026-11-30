@@ -229,6 +229,31 @@ Mọi thiết lập áp dụng trực tiếp trong **Powertools -> Cài đặt**
 <a id="lich-su-phien-ban"></a>
 ## Lịch sử phiên bản
 
+### v2.19.0
+
+**Tính năng mới**
+- `overview` Bổ sung biểu đồ vòng tròn phân bổ mức dùng theo dự án/không gian làm việc và danh sách bản đồ nhiệt hoạt động 28 ô trong Tổng quan, hỗ trợ chuyển đổi theo Token, Request và Chi phí (PR #167, cảm ơn `@hankexu`)
+- `ssh` Hỗ trợ sao lưu mã hóa thông tin đăng nhập đa tài khoản từ xa, chuyển tài khoản kèm kết nối lại và quy chiếu mức sử dụng theo khung yêu cầu trong cửa sổ Linux SSH (#170 / PR #171, cảm ơn `@qimengdunjia`)
+- `sidebar` Bổ sung tùy chọn giữ hội thoại chưa đọc, thay đổi chiều cao danh sách bằng kéo thả hoặc bàn phím và xem trước phản hồi khi di chuột cho nhóm theo dõi "Đang chạy" ghim trên thanh bên (#165 / PR #172, cảm ơn `@FlowerOfFire`, `@openai0229`)
+- `translate` Bổ sung tùy chọn tự động dịch tiêu đề hội thoại mới trong mục Nâng cao bằng lệnh đổi tên gốc cục bộ, không ghi đè tiêu đề cũ hoặc tiêu đề người dùng tự sửa (PR #175, cảm ơn `@everlst`)
+- `auto-allow` Bổ sung tùy chọn tự động cho phép hộp thoại cấp quyền (mặc định tắt) trong Thống kê & Hội thoại với phạm vi tùy chỉnh và giới hạn chỉ dùng ở chế độ Turbo (PR #166, cảm ơn `@shusfun`)
+- `windows` Bổ sung lối tắt khởi chạy trực tiếp một bước trên màn hình nền Windows trong cài đặt Proxy không cần TUN để áp dụng proxy và cổng gỡ lỗi ngay từ lần khởi động nguội mà không cần khởi động lại (#168, cảm ơn `@wuyi-levard`)
+- `ui` Tinh chỉnh bố cục cửa sổ hẹp, hiệu ứng chuyển nội dung thẻ theo hướng, hiệu ứng đóng thẻ nổi đồng nhất và thanh lọc ghim cố định (PR #162, cảm ơn `@ChouChiu`)
+
+**Sửa lỗi**
+- `subagent` Đồng bộ khung tác nhân phụ gắn cố định theo phong cách gốc với thanh tiêu đề tối giản và cột căn giữa 680px, đồng thời bỏ thẻ "Tác nhân phụ" thừa trên thanh trên cùng
+- `subagent` Sửa lỗi đo cửa sổ ngữ cảnh của tác nhân phụ bằng cách đọc trực tiếp `last_token_usage` và `model_context_window` từ rollout Codex và cộng dồn token bộ nhớ đệm tách rời của Anthropic
+- `subagent` Ngăn tác nhân phụ ngoài chạy dài bị hủy ở giới hạn 3 phút của MCP nhờ chạy nền tách biệt, tiếp tục chờ bằng `waitOnly` và bộ giám sát ngắt quãng hoạt động
+- `quota` Sửa lỗi ước lượng hạn mức thấp trên tài khoản mới đăng nhập đã tiêu hao trước đó bằng cách lưu bền cờ chênh lệch từ xa vượt quá 16 mốc kiểm tra, nới lỏng phát hiện mẫu đầu tiên và ưu tiên các đoạn tăng trưởng cục bộ đã xác thực
+- `accounts` Ngăn các hàng trong cửa sổ nổi tài khoản ở thanh bên bị nén và chồng lấn khi lưu nhiều hơn 3 tài khoản (#173, cảm ơn `@onekuta`)
+- `tooltip` Đảm bảo chú thích nổi ở thanh chân lượt luôn đóng khi con trỏ rời khỏi mục tiêu hoặc cửa sổ (#169, cảm ơn `@Hibioru421`)
+- `motion` Vẫn phát các hiệu ứng viền sáng ô nhập liệu và thanh bên mà người dùng chủ động bật ngay cả khi hệ điều hành bật chế độ giảm chuyển động (#174, cảm ơn `@YttriumWillow`)
+- `windows` Tự động vá `sidecar.json` đã cài sang đường dẫn `node.exe` cục bộ chỉ gồm ký tự ASCII khi tên người dùng chứa ký tự không phải ASCII làm lỗi `agy-node.cmd` của Antigravity (#138, cảm ơn `@xyjddd`)
+
+**Hiệu năng**
+- `motion` Tự động tạm dừng hiển thị viền sáng ô nhập liệu và quả cầu tiến độ 3D khi cửa sổ bị ẩn hoặc mất tiêu điểm (PR #162)
+- `sidebar` Thu hẹp phạm vi theo dõi DOM cho tính năng xem trước phản hồi khi di chuột thay vì quan sát toàn bộ cây con `document.body`
+
 ### v2.18.0
 - **Tác nhân phụ (Powertools) (Beta, mặc định tắt)**: Ủy quyền các tác vụ đọc/ghi mã nguồn, chạy kiểm thử và rà soát kho lưu trữ cục bộ qua MCP chính thức (`agy-powertools_external`) cùng Skill nạp dần cho OpenAI Codex cục bộ (tự động phát hiện `codex` CLI độc lập và tệp thực thi tích hợp của `Codex Desktop` trên Windows Store / macOS, tự lấy danh sách mô hình giữ nguyên chữ hoa/thường và mức độ suy luận theo từng mô hình) hoặc các nhà cung cấp tùy chỉnh 4 giao thức, với chi phí hook `PreInvocation` bằng không.
 - **Khung bên gắn cố định gốc, thẻ và không gian làm việc toàn màn hình**: Bổ sung mục `Tác nhân phụ (Powertools)` gọn một dòng `32px` trong Tổng quan kèm vòng tròn ngữ cảnh và nhãn tên mô hình chính xác; nhấp vào sẽ mở khung gắn cố định tích hợp với thanh thẻ gốc của bảng phụ trợ hoặc mở rộng thành không gian làm việc toàn màn hình, tái sử dụng Markdown gốc, khối thu gọn và bong bóng người dùng để hiển thị quá trình suy nghĩ, lệnh gọi công cụ, thay đổi tệp `+X -Y`, cửa sổ nổi ngữ cảnh và tốc độ, nhắn tiếp nhiều lượt cùng lệnh sao chép tiếp quản Codex trên terminal.

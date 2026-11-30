@@ -224,6 +224,31 @@ Chaque réglage s'applique en temps réel dans **Powertools -> Paramètres** et 
 
 ## Historique des versions
 
+### v2.19.0
+
+**Nouveautés**
+- `overview` Ajoute dans Aperçu un anneau d'utilisation par projet/espace de travail et une carte thermique d'activité à 28 créneaux avec bascule entre Tokens, Requêtes et Coût (PR #167, merci `@hankexu`)
+- `ssh` Prend en charge dans les fenêtres Linux SSH la sauvegarde chiffrée multi-compte distante, la bascule avec reconnexion et l'attribution de consommation par fenêtre de requête (#170 / PR #171, merci `@qimengdunjia`)
+- `sidebar` Ajoute au groupe épinglé « En cours » la conservation facultative des discussions non lues, le redimensionnement par glisser-déposer ou clavier et l'aperçu des réponses au survol (#165 / PR #172, merci `@FlowerOfFire`, `@openai0229`)
+- `translate` Ajoute dans Avancé la traduction automatique facultative des titres des nouvelles conversations via renommage local natif, sans écraser les titres existants ni modifiés manuellement (PR #175, merci `@everlst`)
+- `auto-allow` Ajoute dans Stats et chat l'autorisation automatique facultative des demandes de permission (désactivée par défaut), avec portée configurable et restriction au mode Turbo (PR #166, merci `@shusfun`)
+- `windows` Ajoute dans les paramètres du proxy sans TUN un raccourci de lancement direct en une étape sur le Bureau Windows pour injecter le proxy et le port de débogage dès le démarrage à froid sans relance (#168, merci `@wuyi-levard`)
+- `ui` Affine les mises en page en fenêtre étroite, les transitions horizontales du contenu d'onglet, l'animation unifiée de fermeture des popovers et les barres de filtres épinglées (PR #162, merci `@ChouChiu`)
+
+**Corrections**
+- `subagent` Aligne le volet ancré des sous-agents sur le style natif avec un en-tête minimaliste et une colonne centrée de 680px, et supprime l'onglet redondant « Sous-agents » de la barre supérieure
+- `subagent` Corrige la télémétrie de fenêtre de contexte des sous-agents en lisant en direct `last_token_usage` et `model_context_window` du rollout Codex et en additionnant les tokens de cache séparés d'Anthropic
+- `subagent` Empêche les sous-agents externes longs d'échouer à la limite MCP de 3 minutes grâce à l'exécution découplée en arrière-plan, la reprise `waitOnly` et un chien de garde d'inactivité
+- `quota` Corrige les estimations de quota trop basses sur les comptes nouvellement connectés déjà consommés en conservant les marqueurs d'écart distant au-delà de 16 points de contrôle, en assouplissant la détection du premier échantillon et en privilégiant les segments incrémentaux locaux vérifiés
+- `accounts` Empêche les lignes du popover de comptes de la barre latérale de s'écraser et de se chevaucher lorsqu'il y a plus de 3 comptes enregistrés (#173, merci `@onekuta`)
+- `tooltip` Garantit la fermeture des infobulles au survol du pied de tour dès que le curseur quitte la cible ou la fenêtre (#169, merci `@Hibioru421`)
+- `motion` Maintient les animations de faisceau activées explicitement dans la zone de saisie et la barre latérale même lorsque la réduction des animations système est activée (#174, merci `@YttriumWillow`)
+- `windows` Corrige automatiquement `sidecar.json` vers un `node.exe` local en chemin ASCII lorsque les noms d'utilisateur non ASCII cassent `agy-node.cmd` d'Antigravity (#138, merci `@xyjddd`)
+
+**Performance**
+- `motion` Met en pause le faisceau lumineux de la zone de saisie et le rendu de la sphère de progression 3D lorsque la fenêtre est masquée ou inactive (PR #162)
+- `sidebar` Restreint l'observation DOM de l'aperçu au survol au lieu d'observer tout le sous-arbre `document.body`
+
 ### v2.18.0
 - **Sous-agents (Powertools) (Beta, désactivé par défaut)** : délègue les tâches locales de lecture/écriture, de test et de revue de dépôt via MCP officiel (`agy-powertools_external`) et un Skill progressif vers OpenAI Codex local (détection automatique de la CLI `codex` autonome et des binaires intégrés `Codex Desktop` sur Windows Store / macOS, découverte dynamique des modèles avec casse exacte et niveau de raisonnement par modèle) ou vers des fournisseurs personnalisés à quatre protocoles, sans aucun surcoût de hook `PreInvocation`.
 - **Volet latéral ancré natif, onglets et espace de travail plein écran** : ajoute dans Aperçu une section compacte de `32px` `Sous-agents (Powertools)` avec anneaux de contexte et pastilles de modèle exactes ; un clic ouvre un volet ancré intégré à la barre d'onglets native du panneau auxiliaire ou s'étend en espace de travail plein écran réutilisant le Markdown natif, les blocs repliables et les bulles utilisateur pour la réflexion, les appels d'outils, les diffs de fichiers `+X -Y`, les popovers de contexte/vitesse, les messages de suivi et la copie des commandes de reprise Codex en terminal.

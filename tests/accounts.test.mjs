@@ -305,11 +305,12 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     mT: 'select-menu',
     nT: 'select-item'
   });
-  vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels }; globalThis.__agyAccounts = { quotaGroupMeta, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate }; })();`, context);
+  vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, projectIdentity, summarizeProjects, distributionProjects }; globalThis.__agyAccounts = { quotaGroupMeta, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate }; })();`, context);
   vm.runInContext(panelsCode, context);
   const currentOpts = { enabled: true, language: 'zh-CN', overviewRange: 'weeklyQuota', titlebarQuickPanel: true, multiAccount: true, accountSwitcher: true, accountViewMode: 'list', accountQuotaWindow: '5h', autoSwitchAccount: false, proxyEnabled: false, ...opts };
   const panels = context.__agyPanels({
     version: '2.15.0',
+    platform: hooks.platform || '',
     bindings: hooks.bindings || undefined,
     t: v => v,
     defaults: currentOpts,
@@ -373,15 +374,21 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     deleteExternalWorker: id => (hooks.deleteExternalWorker ? hooks.deleteExternalWorker(id) : Promise.resolve({ ok: true, deleted: true })),
     openExternalSubagent: (id, o) => hooks.openExternalSubagent?.(id, o),
     closeExternalSubagent: () => hooks.closeExternalSubagent?.(),
-    expandExternalSubagentFullscreen: id => hooks.expandExternalSubagentFullscreen?.(id),
-    dockExternalSubagent: id => hooks.dockExternalSubagent?.(id),
+    expandExternalSubagentFullscreen: hooks.expandExternalSubagentFullscreen ? id => hooks.expandExternalSubagentFullscreen(id) : undefined,
+    dockExternalSubagent: hooks.dockExternalSubagent ? id => hooks.dockExternalSubagent(id) : undefined,
     selectAuxSubagent: id => hooks.selectAuxSubagent?.(id),
     activeAuxSubagent: () => (typeof hooks.activeAuxSubagent === 'function' ? hooks.activeAuxSubagent() : ''),
     getAuxPaneWidth: () => (typeof hooks.getAuxPaneWidth === 'function' ? hooks.getAuxPaneWidth() : 520),
     setAuxPaneWidth: (w, o) => (typeof hooks.setAuxPaneWidth === 'function' ? hooks.setAuxPaneWidth(w, o) : w),
+    consumeRequestedTab: () => (typeof hooks.consumeRequestedTab === 'function' ? hooks.consumeRequestedTab() : ''),
     consumeRequestedExternalSubagent: () => (typeof hooks.consumeRequestedExternalSubagent === 'function' ? hooks.consumeRequestedExternalSubagent() : ''),
     externalReturnPath: () => (typeof hooks.externalReturnPath === 'function' ? hooks.externalReturnPath() : ''),
-    returnFromPowertools: () => hooks.returnFromPowertools?.()
+    returnFromPowertools: () => hooks.returnFromPowertools?.(),
+    windowsDirectLauncher: () => (typeof hooks.windowsDirectLauncher === 'function' ? hooks.windowsDirectLauncher() : (hooks.windowsDirectLauncher ?? null)),
+    refreshWindowsDirectLauncher: () => (hooks.refreshWindowsDirectLauncher ? hooks.refreshWindowsDirectLauncher() : Promise.resolve(null)),
+    createWindowsDirectLauncher: () => (hooks.createWindowsDirectLauncher ? hooks.createWindowsDirectLauncher() : Promise.resolve({ ok: true, exists: true })),
+    removeWindowsDirectLauncher: () => (hooks.removeWindowsDirectLauncher ? hooks.removeWindowsDirectLauncher() : Promise.resolve({ ok: true, exists: false })),
+    revealWindowsDirectLauncher: () => (hooks.revealWindowsDirectLauncher ? hooks.revealWindowsDirectLauncher() : Promise.resolve({ ok: true }))
   });
   function resolveBoundaryTree(node) {
     if (node == null || typeof node !== 'object') return node;
@@ -1739,6 +1746,24 @@ test('Overview and EventTable do not hide remote SSH or unattributed requests be
   const localOv = ui.renderOverview(localUnattributed);
   assert.ok(ui.find(localOv, 'agy-overview-account-filter'));
   assert.ok(ui.collectText(localOv).includes('2 成功'));
+
+  // Remote SSH dashboard WITH verified remote account displays account badges and remote-only filter while defaulting to 'all'
+  const verifiedRemoteDash = {
+    isRemoteSsh: true,
+    activeAccountEmail: 'remote@example.com',
+    accountEmails: ['remote@example.com'],
+    requests: [
+      { id: 'r-new', model: 'Gemini 4 Hydrogen (Low)', status: 'success', timestampMs: now - 10000, inputTokens: 13800, cacheReadTokens: 0, outputTokens: 42, costUsd: 0.02, accountEmail: 'remote@example.com' },
+      { id: 'r-old', model: 'Gemini 4 Hydrogen (Low)', status: 'success', timestampMs: now - 86400000, inputTokens: 5000, cacheReadTokens: 0, outputTokens: 20, costUsd: 0.01, accountEmail: '' }
+    ],
+    errors: []
+  };
+  const verifiedOv = ui.renderOverview(verifiedRemoteDash);
+  assert.ok(ui.find(verifiedOv, 'agy-overview-account-filter'));
+  assert.ok(ui.collectText(verifiedOv).includes('2 成功'));
+  const verifiedReq = ui.renderEventTable(verifiedRemoteDash, false);
+  const remoteBadges = ui.findAll(verifiedReq, n => n.props?.['data-testid'] === 'agy-request-account').map(n => ui.collectText(n));
+  assert.deepEqual(remoteBadges, ['remote', '未归属']);
 });
 
 
@@ -1876,20 +1901,84 @@ test('AddAccountModal exposes copyable OAuth login link while sign-in is active 
   assert.equal(cancelled, 1);
 });
 
-test('AccountSwitcher and Quotas isolate SSH remote windows and prefer live capabilities email over stale activeId (Issue #57)', () => {
-  // 1. SSH remote store: AccountSwitcher returns null, Quotas shows SSH notice and hides local accounts list
-  const sshUi = createPanelHarness(
-    { isRemoteSsh: true, activeId: '', accounts: [], vaultSupported: false },
+test('AccountSwitcher and Quotas support Scheme B SSH multi-account management, degrade cleanly to Scheme A on non-file hosts, and prefer live capabilities email', async () => {
+  // 1. Scheme A read-only SSH remote store (e.g. macOS Keychain): AccountSwitcher renders current remote card + live quota, hides Add Account; Quotas shows SSH notice and hides overview
+  const sshReadOnlyUi = createPanelHarness(
+    {
+      isRemoteSsh: true,
+      sshHost: 'mac-mini',
+      sshManaged: false,
+      activeId: 'live-current',
+      accounts: [{ id: 'live-current', email: 'remote@example.com', name: 'Remote Dev', tier: { id: 'g1-pro-tier', name: 'Google AI Pro' }, groups: [] }],
+      vaultSupported: false,
+      vaultReason: '远端主机为 macOS（使用系统钥匙串），暂不支持远端切号，当前仅展示实时账号与额度'
+    },
     { enabled: true, multiAccount: true, accountSwitcher: true, language: 'zh-CN' },
     { capabilities: { email: 'remote@example.com', name: 'Remote Dev', plan: 'Google AI Pro', planId: 'g1-pro-tier' } }
   );
-  assert.equal(sshUi.renderSwitcher(), null);
-  const sshQuotas = sshUi.renderQuotas();
-  assert.ok(sshUi.find(sshQuotas, 'agy-accounts-ssh-notice'));
-  assert.equal(sshUi.find(sshQuotas, 'agy-accounts-overview'), null);
-  assert.ok(sshUi.collectText(sshQuotas).includes('remote@example.com'));
+  let roSwitcher = sshReadOnlyUi.renderSwitcher();
+  assert.ok(roSwitcher, 'Scheme A SSH window should still render bottom-left account card');
+  const roTrigger = sshReadOnlyUi.find(roSwitcher, 'agy-account-switcher-trigger');
+  assert.ok(sshReadOnlyUi.collectText(roTrigger).includes('remote@example.com'));
+  roTrigger.props.onClick();
+  roSwitcher = sshReadOnlyUi.renderSwitcher();
+  assert.ok(sshReadOnlyUi.find(roSwitcher, 'agy-popover-ssh-badge'));
+  assert.ok(sshReadOnlyUi.find(roSwitcher, 'agy-popover-ssh-readonly'));
+  assert.equal(sshReadOnlyUi.find(roSwitcher, 'agy-account-add-quick'), null);
+  assert.ok(sshReadOnlyUi.find(roSwitcher, 'agy-account-open-settings'));
+  const sshQuotas = sshReadOnlyUi.renderQuotas();
+  assert.ok(sshReadOnlyUi.find(sshQuotas, 'agy-accounts-ssh-notice'));
+  assert.equal(sshReadOnlyUi.find(sshQuotas, 'agy-accounts-overview'), null);
+  assert.ok(sshReadOnlyUi.collectText(sshQuotas).includes('remote@example.com'));
 
-  // 2. Local store: AccountSwitcher prefers live cap.email when store.activeId lags behind
+  // 2. Scheme B managed SSH remote store: full AccountSwitcher + Add Account + Switch modal + manualReconnectRequired notice + Quotas management with SSH host badge
+  const sshManagedUi = createPanelHarness(
+    {
+      isRemoteSsh: true,
+      sshHost: 'myserver',
+      sshManaged: true,
+      sshUsesCustomConfig: true,
+      activeId: 'ssh-a',
+      accounts: [
+        { id: 'ssh-a', email: 'primary@example.com', name: 'Remote Primary', tier: { id: 'g1-pro-tier', name: 'Google AI Pro' }, hasCredential: true, groups: [] },
+        { id: 'ssh-b', email: 'backup@example.com', name: 'Remote Backup', tier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' }, hasCredential: true, groups: [] }
+      ],
+      vaultSupported: true
+    },
+    { enabled: true, multiAccount: true, accountSwitcher: true, language: 'zh-CN' },
+    {
+      capabilities: { email: 'primary@example.com', name: 'Remote Primary', plan: 'Google AI Pro', planId: 'g1-pro-tier' },
+      switchAccountImpl: async () => ({ ok: true, manualReconnectRequired: true })
+    }
+  );
+  let bSwitcher = sshManagedUi.renderSwitcher();
+  sshManagedUi.find(bSwitcher, 'agy-account-switcher-trigger').props.onClick();
+  bSwitcher = sshManagedUi.renderSwitcher();
+  assert.equal(sshManagedUi.collectText(sshManagedUi.find(bSwitcher, 'agy-popover-ssh-badge')), 'SSH: myserver');
+  assert.ok(sshManagedUi.find(bSwitcher, 'agy-account-add-quick'));
+  assert.ok(sshManagedUi.find(bSwitcher, 'agy-account-row-ssh-b'));
+  // Click second account to open SwitchConfirmModal with SSH-specific language_server & reconnect copy (zero middle dots)
+  sshManagedUi.find(bSwitcher, 'agy-account-row-ssh-b').props.onClick();
+  bSwitcher = sshManagedUi.renderSwitcher();
+  const switchDlg = sshManagedUi.find(bSwitcher, 'agy-account-switch-dialog');
+  assert.ok(switchDlg);
+  const switchDlgText = sshManagedUi.collectText(switchDlg);
+  assert.ok(switchDlgText.includes('language_server'));
+  assert.ok(switchDlgText.includes('myserver'));
+  for (const forbidden of ['\u00b7', '\u2022', '\u2027', '\u30fb']) {
+    assert.equal(switchDlgText.includes(forbidden), false);
+  }
+  sshManagedUi.find(switchDlg, 'agy-switch-confirm').props.onClick();
+  await new Promise(r => setImmediate(r));
+  bSwitcher = sshManagedUi.renderSwitcher();
+  assert.ok(sshManagedUi.collectText(sshManagedUi.find(bSwitcher, 'agy-popover-manual-restart')).includes('SSH'));
+
+  const managedQuotas = sshManagedUi.renderQuotas();
+  assert.equal(sshManagedUi.find(managedQuotas, 'agy-accounts-ssh-notice'), null);
+  assert.ok(sshManagedUi.find(managedQuotas, 'agy-accounts-overview'));
+  assert.equal(sshManagedUi.collectText(sshManagedUi.find(managedQuotas, 'agy-accounts-ssh-badge')), 'SSH: myserver');
+
+  // 3. Local store: AccountSwitcher prefers live cap.email when store.activeId lags behind
   const localUi = createPanelHarness(
     {
       activeId: 'acct-old',
@@ -3786,11 +3875,13 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.ok(permTrigger);
   assert.equal(ui.findAll(permTrigger, n => n.type === 'icon')[0].props.name, 'visibility');
   assert.ok(ui.collectText(permTrigger).includes('只读'));
-  assert.equal(ui.find(tree, 'agy-setting-externalPermission-workspace-exec'), null, 'Permission popover options start closed');
+  assert.equal(permTrigger.props['aria-expanded'], false, 'Permission popover starts closed');
   permTrigger.props.onClick();
   tree = ui.renderSettings();
+  assert.equal(ui.find(tree, 'agy-setting-externalPermission').props['aria-expanded'], true);
   const permPop = ui.find(tree, 'agy-external-permission-popover');
   assert.ok(permPop, 'Permission popover opens on trigger click');
+  assert.ok(String(permPop.props.className || '').includes('pt-popover-card'));
   assert.ok(ui.collectText(permPop).includes('工作区权限'));
   for (const [val, ico, title, sub] of [
     ['read-only', 'visibility', '只读', '仅读取、搜索与审查，不修改文件。'],
@@ -3868,9 +3959,15 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(ovTree)), false);
 
   // 4. Full-Screen SubagentWorkspaceView via Page() & direct interactions
-  // Regular Page shows conditional "子智能体" tab when externalSubagents === true
+  // Regular Page nav keeps ONLY the 6 standard tabs even when externalSubagents === true (no redundant 7th subagents tab)
   let pageTree = ui.renderPage();
-  assert.ok(ui.find(pageTree, 'agy-tab-subagents'), 'Page nav shows 子智能体 tab when externalSubagents is enabled');
+  assert.equal(ui.find(pageTree, 'agy-tab-subagents'), null, 'Page nav must NOT render redundant 子智能体 tab even when externalSubagents is enabled');
+  const navEl = ui.find(pageTree, 'agy-page-tabs');
+  assert.ok(navEl && navEl.props.className.includes('agy-pill'), 'Page tabs nav keeps agy-pill capsule class');
+  assert.deepEqual(
+    navEl.children.map(btn => btn.props?.['data-testid']),
+    ['agy-tab-overview', 'agy-tab-requests', 'agy-tab-errors', 'agy-tab-quota', 'agy-tab-pricing', 'agy-tab-settings']
+  );
 
   // Opening with requestedExternalSubagent enters full-screen SubagentWorkspaceView
   ui.unmountComponent('page');
@@ -3880,8 +3977,12 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   let wsTree = ui.renderPage();
   flushEffects();
   assert.ok(ui.find(wsTree, 'agy-subagent-workspace'), 'Page renders full-screen SubagentWorkspaceView');
-  assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-title')).trim(), 'Backend Hardening Reviewer');
-  assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-model')).trim(), 'claude-sonnet-4.5');
+  const wsHeader = ui.find(wsTree, 'agy-subws-header');
+  assert.equal(ui.collectText(ui.find(wsHeader, 'agy-subws-title')).trim(), 'Backend Hardening Reviewer');
+  assert.equal(ui.find(wsHeader, 'agy-subws-model'), null, 'Model pill must not clutter top header');
+  assert.equal(ui.find(wsHeader, 'agy-subws-perm'), null, 'Permission pill must not clutter top header');
+  assert.equal(ui.find(wsHeader, 'agy-subws-clear'), null, 'Clear completed moved into right sidebar header');
+  assert.equal(ui.collectText(ui.find(wsTree, 'agy-ext-subagent-composer-model')).trim(), 'claude-sonnet-4.5');
   assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-perm')).trim(), '编辑代码');
 
   // Timeline: summary row, prompt, collapsible thinking, collapsible tool calls, safe markdown, expandable changed files card
@@ -3890,6 +3991,11 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.ok(summaryText.includes('2 步'));
   assert.ok(summaryText.includes('12.4K tok'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(summaryText), false);
+
+  // Completed turn collapses thinking & tool calls behind a native-style work disclosure row; expanding reveals thinking & tool toggles
+  assert.equal(ui.find(wsTree, 'agy-subws-work-body-0'), null, 'Completed turn work starts collapsed like native Antigravity');
+  ui.find(wsTree, 'agy-subws-work-toggle-0').props.onClick();
+  wsTree = ui.renderPage();
 
   assert.equal(ui.find(wsTree, 'agy-subws-thinking-body-0-0'), null, 'Thinking starts collapsed');
   ui.find(wsTree, 'agy-subws-thinking-toggle-0-0').props.onClick();
@@ -3956,23 +4062,23 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.ok(ui.find(wsTree, 'agy-ext-subagent-stop'), 'Stop button appears while running');
   assert.equal(ui.find(wsTree, 'agy-ext-subagent-send'), null, 'Send button hidden while running');
 
-  // Clicking Stop aborts running subagent -> clear completed button becomes available
+  // Clicking Stop aborts running subagent -> clear completed button appears in right sidebar header next to 已完成
   ui.find(wsTree, 'agy-ext-subagent-stop').props.onClick();
   await new Promise(r => setImmediate(r));
   assert.deepEqual(abortWorkerCalls, ['sub_active']);
   wsTree = ui.renderPage();
-  const clearBtn = ui.find(wsTree, 'agy-subws-clear');
-  assert.ok(clearBtn);
+  const clearBtn = ui.find(ui.find(wsTree, 'agy-subws-sidebar'), 'agy-subws-clear');
+  assert.ok(clearBtn, 'Clear completed button resides in right sidebar header next to Completed');
   clearBtn.props.onClick();
   await new Promise(r => setImmediate(r));
   assert.equal(clearWorkerCalls.length, 1);
 
-  // Back button calls returnFromPowertools; Full dashboard button returns to regular Page tabs
-  ui.find(wsTree, 'agy-subws-back').props.onClick();
-  assert.equal(returnCalls, 1);
-  ui.find(wsTree, 'agy-subws-full-view').props.onClick();
+  // Fullscreen toggle button shows 停靠侧栏 and returns to regular Page tabs when dockExternalSubagent is absent
+  const toggleBtnFs = ui.find(wsTree, 'agy-ext-subagent-toggle-fullscreen');
+  assert.ok(ui.collectText(toggleBtnFs).includes('停靠侧栏'));
+  toggleBtnFs.props.onClick();
   wsTree = ui.renderPage();
-  assert.ok(ui.find(wsTree, 'agy-management-page'), 'Full dashboard button exits subagent workspace back to regular Powertools tabs');
+  assert.ok(ui.find(wsTree, 'agy-management-page'), 'Dock/exit fallback returns to regular Powertools tabs when no dockExternalSubagent hook exists');
 
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(wsTree)), false);
 
@@ -4237,9 +4343,12 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   assert.equal(ui.find(ovTree, 'agy-external-worker-row-ctx-sub_legacy_1'), null);
   assert.equal(ui.collectText(ui.find(ovTree, 'agy-external-worker-row-tok-sub_legacy_1')).trim(), '3.5K');
 
-  // 2. Full-Screen SubagentWorkspaceView: Header resume copy + effort pill + Right sidebar Context Ring + Composer Context/Speed popovers
+  // 2. Full-Screen SubagentWorkspaceView: Clean title-only header + Right sidebar Context Ring + Composer metadata/effort/perm/resume copy & Context/Speed popovers
   let wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_codex_1' });
-  assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-model')).trim(), 'cpa/GPT-6.2-Astra');
+  const codexHeader = ui.find(wsTree, 'agy-subws-header');
+  assert.equal(ui.find(codexHeader, 'agy-subws-model'), null);
+  assert.equal(ui.find(codexHeader, 'agy-subws-effort'), null);
+  assert.equal(ui.find(codexHeader, 'agy-ext-subagent-copy-resume'), null);
   assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-effort')).trim(), 'xhigh');
   assert.equal(ui.collectText(ui.find(wsTree, 'agy-ext-subagent-backend')).trim(), 'Codex');
   assert.equal(ui.collectText(ui.find(wsTree, 'agy-ext-subagent-composer-model')).trim(), 'cpa/GPT-6.2-Astra');
@@ -4249,19 +4358,19 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   assert.ok(sideRing, 'Full-screen sidebar must render Context Ring');
   assert.equal(ui.collectText(sideRing).trim(), '23.3%');
 
-  // Codex terminal resume copy button copies exact command & flips to 已复制 for 2s
+  // Codex terminal resume copy icon button in composer copies exact command & flips aria-label/icon to 已复制 for 2s
   const copyResumeBtn = ui.find(wsTree, 'agy-ext-subagent-copy-resume');
-  assert.ok(copyResumeBtn, 'Codex session must show Copy resume command button');
-  assert.ok(ui.collectText(copyResumeBtn).includes('复制终端接管命令'));
+  assert.ok(copyResumeBtn, 'Codex session must show Copy resume command button in bottom composer');
+  assert.equal(copyResumeBtn.props['aria-label'], '复制终端接管命令');
   copyResumeBtn.props.onClick();
   await new Promise(r => setImmediate(r));
   assert.deepEqual(clipboardWrites, ['"codex" resume 01a2b3c4-5678-90ab-cdef']);
   wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_codex_1' });
-  assert.ok(ui.collectText(ui.find(wsTree, 'agy-ext-subagent-copy-resume')).includes('已复制'));
+  assert.equal(ui.find(wsTree, 'agy-ext-subagent-copy-resume').props['aria-label'], '已复制');
   assert.equal(timers.at(-1)?.ms, 2000);
   timers.at(-1).fn();
   wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_codex_1' });
-  assert.ok(ui.collectText(ui.find(wsTree, 'agy-ext-subagent-copy-resume')).includes('复制终端接管命令'));
+  assert.equal(ui.find(wsTree, 'agy-ext-subagent-copy-resume').props['aria-label'], '复制终端接管命令');
 
   // Bottom composer Context Ring trigger & clickable Context popover
   const ctxTrigger = ui.find(wsTree, 'agy-ext-subagent-ctx-trigger');
@@ -4275,10 +4384,10 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   assert.ok(ctxPopover, 'Clicking context ring opens Context popover');
   const ctxPopText = ui.collectText(ctxPopover);
   assert.ok(ctxPopText.includes('上下文窗口'));
-  assert.ok(ctxPopText.includes('23.3%'));
-  assert.ok(ctxPopText.includes('缓存复用'));
-  assert.ok(ctxPopText.includes('新增输入'));
-  assert.ok(ctxPopText.includes('缓存命中率'));
+  assert.ok(ctxPopText.includes('已使用 23.3%'));
+  assert.ok(ctxPopText.includes('剩余空间'));
+  assert.ok(ctxPopText.includes('缓存复用上下文'));
+  assert.ok(ctxPopText.includes('本步新增输入'));
   assert.ok(ctxPopText.includes('79.8%'));
   assert.ok(ctxPopText.includes('累计输入'));
   assert.ok(ctxPopText.includes('累计输出'));
@@ -4531,9 +4640,23 @@ test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Co
   ui.find(dockedTree, 'agy-subws-toggle-sidebar').props.onClick();
   dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_dock_a' });
   assert.ok(ui.find(dockedTree, 'agy-subws-sidebar'), 'Clicking right-sidebar toggle restores right subagent list');
-  assert.equal(ui.collectText(ui.find(dockedTree, 'agy-subws-model')).trim(), 'cpa/gpt-6.2-astra');
+  const dockedHeader = ui.find(dockedTree, 'agy-subws-header');
+  assert.equal(ui.collectText(ui.find(dockedHeader, 'agy-ext-subagent-title')).trim(), 'Native UI Auditor');
+  assert.equal(ui.find(dockedHeader, 'agy-ext-subagent-switcher'), null, 'Header removes dropdown switcher chevron');
+  assert.equal(ui.find(dockedHeader, 'agy-subws-model'), null, 'Header removes model pill');
+  assert.equal(ui.find(dockedHeader, 'agy-subws-effort'), null, 'Header removes effort pill');
+  assert.equal(ui.find(dockedHeader, 'agy-subws-perm'), null, 'Header removes perm pill');
+  assert.equal(ui.collectText(ui.find(dockedTree, 'agy-ext-subagent-composer-model')).trim(), 'cpa/gpt-6.2-astra');
   assert.equal(ui.collectText(ui.find(dockedTree, 'agy-subws-effort')).trim(), 'xhigh');
   assert.equal(ui.collectText(ui.find(dockedTree, 'agy-subws-perm')).trim(), '编辑与命令');
+
+  // Compact permission popover inside composer updates permission cleanly
+  ui.find(dockedTree, 'agy-subws-perm').props.onClick();
+  dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_dock_a' });
+  assert.ok(ui.find(dockedTree, 'agy-subws-perm-popover'), 'Clicking composer permission badge opens compact permission popover');
+  ui.find(dockedTree, 'agy-subws-perm-option-workspace-write').props.onClick();
+  dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_dock_a' });
+  assert.equal(ui.find(dockedTree, 'agy-subws-perm-popover'), null);
 
   // Native user bubble frame class & inner class
   const bubbleFrames = ui.findAll(dockedTree, n => typeof n.props?.className === 'string' && n.props.className.includes('agy-user-bubble-frame'));
@@ -4558,17 +4681,14 @@ test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Co
   // Native Uy send button
   assert.equal(ui.find(dockedTree, 'agy-ext-subagent-send').type, 'button');
 
-  // Switcher popover switches sessions in 1 click without 3rd column
-  ui.find(dockedTree, 'agy-ext-subagent-switcher').props.onClick();
-  dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_dock_a' });
-  const switcherPop = ui.find(dockedTree, 'agy-ext-subagent-switcher-popover');
-  assert.ok(switcherPop);
-  ui.find(switcherPop, 'agy-ext-switcher-row-sub_dock_b').props.onClick();
+  // Right sidebar switches sessions in 1 click
+  ui.find(ui.find(dockedTree, 'agy-subws-sidebar'), 'agy-subws-side-row-sub_dock_b').props.onClick();
   assert.deepEqual(switchedIds, ['sub_dock_b']);
 
-  // Expand full screen & Close buttons
+  // Expand full view (完整视图) & Close buttons (and close hidden when nativeTab === true)
   const toggleBtn = ui.find(dockedTree, 'agy-ext-subagent-toggle-fullscreen');
   assert.equal(ui.findAll(toggleBtn, n => n.type === 'icon')[0].props.name, 'open_in_full');
+  assert.ok(ui.collectText(toggleBtn).includes('完整视图'));
   toggleBtn.props.onClick();
   assert.deepEqual(expandedIds, ['sub_dock_b']);
 
@@ -4576,6 +4696,8 @@ test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Co
   assert.equal(ui.findAll(closeBtn, n => n.type === 'icon')[0].props.name, 'close');
   closeBtn.props.onClick();
   assert.equal(closedCount, 1);
+  const nativeTabTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_dock_a', nativeTab: true });
+  assert.equal(ui.find(nativeTabTree, 'agy-ext-subagent-close'), null, 'Close button hidden when nativeTab === true');
 
   // Sash keyboard resize & double-click reset
   const sash = ui.find(dockedTree, 'agy-ext-aux-sash');
@@ -4620,4 +4742,306 @@ test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Co
   assert.ok(errUi.findAll(fallbackMd, n => n.type === 'strong').length >= 1, 'Safe React fallback renders bold');
   assert.ok(errUi.findAll(fallbackMd, n => n.type === 'code').length >= 1, 'Safe React fallback renders inline code');
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(errUi.collectText(fallbackTree)), false);
+});
+
+test('Overview renders ProjectUsage with donut chart (distributionProjects), usage-sorted heatmap list, and zero middle dots (PR #167)', () => {
+  const ui = createPanelHarness(null, { overviewRange: 'today', language: 'zh-CN' });
+  const now = Date.now();
+  const dash = {
+    requests: [
+      { id: 'r1', conversationId: 'c1', projectName: 'alpha', projectPath: '/work/alpha', timestampMs: now - 60000, model: 'Gemini 4 Neon (High)', inputTokens: 100, cacheReadTokens: 0, outputTokens: 50, costUsd: 0.05, status: 'success' },
+      { id: 'r2', conversationId: 'c2', projectName: 'gamma', projectPath: '/work/gamma', timestampMs: now - 30000, model: 'Gemini 4 Neon (High)', inputTokens: 8000, cacheReadTokens: 2000, outputTokens: 500, costUsd: 0.5, status: 'success' },
+      { id: 'r3', conversationId: 'c3', projectName: 'beta', projectPath: '/work/beta', timestampMs: now - 10000, model: 'Gemini 4 Neon (High)', inputTokens: 2000, cacheReadTokens: 0, outputTokens: 100, costUsd: 0.1, status: 'success' },
+      { id: 'r4', conversationId: 'c4', projectName: '', projectPath: '', timestampMs: now - 5000, model: 'Gemini 4 Neon (High)', inputTokens: 50, cacheReadTokens: 0, outputTokens: 10, costUsd: 0.01, status: 'success' }
+    ]
+  };
+  let tree = ui.renderOverview(dash);
+  const donut = ui.find(tree, 'agy-project-donut');
+  assert.ok(donut);
+  const segs = ui.findAll(donut, n => n.type === 'circle' && n.props?.['data-project']);
+  assert.equal(segs.length, 4);
+  assert.equal(segs[0].props.strokeWidth, 12, 'Project donut matches PR #162 thin ring style');
+  assert.ok(ui.find(tree, 'agy-project-heatmap-list'));
+  assert.equal(ui.find(tree, 'agy-project-row-0').props['data-project-id'], '/work/gamma');
+  assert.equal(ui.find(tree, 'agy-project-row-1').props['data-project-id'], '/work/beta');
+  assert.equal(ui.find(tree, 'agy-project-row-2').props['data-project-id'], '/work/alpha');
+  assert.equal(ui.find(tree, 'agy-project-row-3').props['data-project-id'], '__unassigned__');
+
+  // Verify row tooltips contain zero middle dots
+  const tips = ui.findAll(tree, n => typeof n.props?.['data-pt-tip'] === 'string').map(n => n.props['data-pt-tip']);
+  assert.ok(tips.some(tip => tip.includes('会话:') && tip.includes('/')), 'Project row tooltip uses clean / separator');
+  for (const tip of tips) {
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(tip), false, `Forbidden middle dot in tooltip: ${tip}`);
+  }
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(tree)), false);
+
+  // Clicking a project row highlights it on the donut chart and shows clear chip
+  ui.find(tree, 'agy-project-row-1').props.onClick();
+  tree = ui.renderOverview(dash);
+  assert.equal(ui.find(tree, 'agy-project-row-1').props['data-selected'], 'true');
+  assert.ok(ui.find(tree, 'agy-project-donut-chip'));
+  assert.ok(ui.collectText(ui.find(tree, 'agy-project-donut-chip')).includes('beta'));
+});
+
+test('Issues #173 & #174 + PR #162: >3 account popover flex-shrink:0, opt-in beam animations ignore reduced-motion, EventTable filter reset, ProgressOrb blur pause, and 680px subagent layout CSS', () => {
+  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+
+  // Issue #173: .pt-acct-pop-item has flex-shrink:0 so >3 accounts never squash inside scrollable list
+  assert.match(panelsSrc, /\.pt-acct-pop-item\{[^}]*flex-shrink:0/);
+  const fiveAccounts = Array.from({ length: 5 }, (_, i) => ({
+    id: `acct-${i + 1}`,
+    email: `user${i + 1}@example.com`,
+    name: `Account ${i + 1}`,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    hasCredential: true,
+    groups: []
+  }));
+  const swUi = createPanelHarness(
+    { activeId: 'acct-1', accounts: fiveAccounts, vaultSupported: true },
+    { enabled: true, multiAccount: true, accountSwitcher: true }
+  );
+  let swTree = swUi.renderSwitcher();
+  swUi.find(swTree, 'agy-account-switcher-trigger').props.onClick();
+  swTree = swUi.renderSwitcher();
+  for (let i = 1; i <= 5; i++) {
+    assert.ok(swUi.find(swTree, `agy-account-row-acct-${i}`), `Account row ${i} rendered`);
+  }
+
+  // Issue #174: opt-in beam preview animations run unconditionally (not gated by prefers-reduced-motion)
+  assert.match(panelsSrc, /\.pt-beam-sample-slide\{[^}]*animation:pt-beam-stage-sweep/);
+  assert.doesNotMatch(panelsSrc, /@media\(prefers-reduced-motion:no-preference\)\{\.pt-beam-sample-slide/);
+  assert.doesNotMatch(panelsSrc, /@media\(prefers-reduced-motion:reduce\)\{\s*\.pt-beam-sample/);
+  // Non-beam reduced-motion guards remain intact
+  assert.match(panelsSrc, /@media\(prefers-reduced-motion:reduce\)\{\.pt-skel,\.pt-skel-ring\{animation:none!important\}\}/);
+  assert.match(panelsSrc, /\.pt-popover-card\[data-popover-popup\]/);
+
+  // SubagentWorkspaceView tighter 680px centered layout & named container agy-subws
+  assert.match(panelsSrc, /\.pt-subws-page\{[^}]*container:agy-subws\/inline-size/);
+  assert.match(panelsSrc, /\.pt-subws-col,\.pt-subws-feed-inner\{max-width:680px;/);
+  assert.match(panelsSrc, /\.pt-subws-composer-wrap,\.pt-subws-composer-inner\{max-width:680px;/);
+  assert.match(panelsSrc, /@container agy-subws \(max-width:720px\)\{\.pt-subws-side\{display:none\}\}/);
+
+  // PR #162: container breakpoints, sticky filter bar top:0, and EventTable clear-filter reset
+  assert.match(panelsSrc, /@container agy-page \(max-width:720px\)/);
+  assert.match(panelsSrc, /@container agy-page \(max-width:560px\)/);
+  assert.match(panelsSrc, /\.pt-page \.pt-filter-bar\{position:sticky;top:0;z-index:19;/);
+
+  // Restore v2.18.0 capsule pill tab styling (zero --primary blue active tab fill) & 6-tab nav bar
+  assert.match(panelsSrc, /\.pt-tabs\{[^}]*border-radius:9999px;[^}]*--pt-tab-active-bg:var\(--secondary\);--pt-tab-active-shadow:none;--pt-tab-radius:9999px/);
+  assert.match(panelsSrc, /\.pt-tab\{[^}]*border-radius:9999px;/);
+  assert.match(panelsSrc, /\.pt-qp-tabs\{[^}]*border-radius:9999px;[^}]*--pt-tab-active-bg:var\(--card\);--pt-tab-active-shadow:0 1px 2px rgba\(0,0,0,\.14\);--pt-tab-radius:9999px/);
+  assert.match(panelsSrc, /\.pt-qp-tab\{[^}]*border-radius:9999px;/);
+  assert.doesNotMatch(panelsSrc, /--pt-tab-active-(?:bg|shadow):[^;}]*var\(--primary\)/, 'Tab active pill must NOT use light-blue --primary tint or outline');
+  assert.doesNotMatch(panelsSrc, /\.pt-tab\[aria-current=page\][^{]*\{[^}]*var\(--primary\)/);
+  assert.doesNotMatch(panelsSrc, /\.pt-qp-tab\[aria-current=page\][^{]*\{[^}]*var\(--primary\)/);
+
+  // 6 standard top nav tabs & QuickPopover tabs even with externalSubagents + multiAccount enabled; agy-pill restored on Tabs & Settings categories
+  const tabUi = createPanelHarness(null, { enabled: true, language: 'zh-CN', multiAccount: true, externalSubagents: true, titlebarQuickPanel: true });
+  const tabPageTree = tabUi.renderPage();
+  const topNav = tabUi.find(tabPageTree, 'agy-page-tabs');
+  assert.equal(topNav.props.className, 'agy-pill pt-tabs');
+  assert.deepEqual(
+    topNav.children.map(btn => btn.props?.['data-testid']),
+    ['agy-tab-overview', 'agy-tab-requests', 'agy-tab-errors', 'agy-tab-quota', 'agy-tab-pricing', 'agy-tab-settings']
+  );
+  assert.deepEqual(
+    topNav.children.map(btn => tabUi.collectText(btn).trim()),
+    ['概览', '请求事件', '错误事件', '账号与额度', '价格', '设置']
+  );
+  assert.equal(tabUi.find(tabPageTree, 'agy-tab-subagents'), null);
+  for (const btn of topNav.children) {
+    assert.equal(btn.props.className, 'agy-pill pt-tab');
+  }
+  const settingsTabTree = tabUi.renderSettings();
+  const catNav = tabUi.find(settingsTabTree, 'agy-settings-categories');
+  assert.equal(catNav.props.className, 'agy-pill pt-tabs pt-settings-tabs');
+  for (const btn of catNav.children) {
+    assert.equal(btn.props.className, 'agy-pill pt-tab');
+  }
+  let qpTree = tabUi.renderQuickPopover();
+  tabUi.find(qpTree, 'agy-titlebar-quick-trigger').props.onClick();
+  qpTree = tabUi.renderQuickPopover();
+  const qpNav = tabUi.find(qpTree, 'agy-quick-tabs');
+  assert.deepEqual(
+    qpNav.children.map(btn => btn.props?.['data-testid']),
+    ['agy-quick-tab-overview', 'agy-quick-tab-requests', 'agy-quick-tab-errors', 'agy-quick-tab-quota', 'agy-quick-tab-pricing', 'agy-quick-tab-settings']
+  );
+  assert.equal(tabUi.find(qpTree, 'agy-quick-tab-subagents'), null);
+
+  // Legacy openManagementTab('subagents') gracefully opens SubagentWorkspaceView when enabled, or falls back to overview when disabled
+  let legacyReq = 'subagents';
+  const legacyEnabledUi = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    consumeRequestedTab: () => { const v = legacyReq; legacyReq = ''; return v; }
+  });
+  let legacyTree = legacyEnabledUi.renderPage();
+  assert.ok(legacyEnabledUi.find(legacyTree, 'agy-subagent-workspace'), 'Legacy subagents tab request enters SubagentWorkspaceView when enabled');
+  legacyEnabledUi.find(legacyTree, 'agy-ext-subagent-toggle-fullscreen').props.onClick();
+  legacyTree = legacyEnabledUi.renderPage();
+  assert.ok(legacyEnabledUi.find(legacyTree, 'agy-management-page'), 'Exiting SubagentWorkspaceView returns cleanly to 6-tab Page');
+  assert.equal(legacyEnabledUi.find(legacyTree, 'agy-tab-overview').props['aria-current'], 'page');
+
+  let legacyReqOff = 'subagents';
+  const legacyDisabledUi = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: false }, {
+    consumeRequestedTab: () => { const v = legacyReqOff; legacyReqOff = ''; return v; }
+  });
+  const legacyDisabledTree = legacyDisabledUi.renderPage();
+  assert.ok(legacyDisabledUi.find(legacyDisabledTree, 'agy-management-page'), 'Legacy subagents tab request falls back to dashboard when disabled');
+  assert.equal(legacyDisabledUi.find(legacyDisabledTree, 'agy-tab-overview').props['aria-current'], 'page');
+  assert.equal(legacyDisabledUi.find(legacyDisabledTree, 'agy-tab-subagents'), null);
+  const now = Date.now();
+  const devDash = {
+    devices: [
+      { deviceId: 'dev-1', deviceName: 'Desktop', isLocal: true },
+      { deviceId: 'dev-2', deviceName: 'Laptop', isLocal: false }
+    ],
+    requests: [
+      { id: 'r1', deviceId: 'dev-1', deviceName: 'Desktop', model: 'Gemini 4 Neon (High)', status: 'success', timestampMs: now - 1000, inputTokens: 100, cacheReadTokens: 0, outputTokens: 20, costUsd: 0.01 },
+      { id: 'r2', deviceId: 'dev-2', deviceName: 'Laptop', model: 'Gemini 4 Carbon (High)', status: 'success', timestampMs: now - 2000, inputTokens: 200, cacheReadTokens: 0, outputTokens: 40, costUsd: 0.02 }
+    ]
+  };
+  const evUi = createPanelHarness(null, { enabled: true, language: 'zh-CN' });
+  let evTree = evUi.renderEventTable(devDash, false);
+  evUi.find(evTree, 'agy-device-filter-dev-1').props.onClick();
+  evTree = evUi.renderEventTable(devDash, false);
+  evUi.find(evTree, 'agy-model-filter-Gemini 4 Carbon (High)').props.onClick();
+  evTree = evUi.renderEventTable(devDash, false);
+  assert.ok(evUi.find(evTree, 'agy-events-empty'), 'Filtered-out EventTable shows empty state');
+  evUi.find(evTree, 'agy-events-clear-filter').props.onClick();
+  evTree = evUi.renderEventTable(devDash, false);
+  assert.equal(evUi.find(evTree, 'agy-events-empty'), null, 'Clear filter restores rows and resets device filter');
+  assert.equal(evUi.find(evTree, 'agy-device-filter-all').props.selected, true);
+
+  // PR #162: ProgressOrb pauses RAF on window blur/hidden and wakes on focus
+  assert.match(panelsSrc, /const inForeground=\(\)=>!document\.hidden&&document\.hasFocus\?\.\(\)!==false;/);
+  assert.match(panelsSrc, /globalThis\.window\?\.addEventListener\?\.\('blur',wake\)/);
+
+  // Strict hygiene: zero middle dots, zero raw numeric CSS font-weight, zero personal paths
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(panelsSrc), false, 'lib/native-panels.js must have ZERO forbidden middle dots');
+  assert.equal(/font-weight\s*:\s*(?:100|200|300|400|500|600|700|800|900)(?=[;}!])/.test(panelsSrc), false, 'lib/native-panels.js must have ZERO raw numeric CSS font-weight');
+  assert.equal(/C:\\Users\\[A-Za-z0-9._-]+\\|\/Users\/[A-Za-z0-9._-]+\//.test(panelsSrc), false, 'lib/native-panels.js must not hardcode personal local paths');
+});
+
+test('PR #166 autoAllow, PR #172 sidebarRunningGroupKeepUnread, PR #175 betaSidebarTitleTranslate, and Issue #168 Windows Direct Launcher Settings UI', async () => {
+  const changes = [];
+  let winExists = false;
+  let createCalls = 0, removeCalls = 0, revealCalls = 0;
+  const clipboardWrites = [];
+  const ui = createPanelHarness(
+    null,
+    {
+      enabled: true,
+      language: 'zh-CN',
+      sidebarRunningGroup: false,
+      sidebarRunningGroupKeepUnread: false,
+      autoAllow: false,
+      autoAllowScope: 'once',
+      autoAllowTurboOnly: true,
+      betaSidebarTitleTranslate: false,
+      betaThinkingEngine: 'free'
+    },
+    {
+      platform: 'win32',
+      onChange: patch => changes.push(patch),
+      onClipboardWrite: txt => clipboardWrites.push(txt),
+      windowsDirectLauncher: () => ({
+        supported: true,
+        exists: winExists,
+        cliCommand: 'node "%USERPROFILE%\\.gemini\\config\\plugins\\agy-powertools\\scripts\\launch-windows.mjs"'
+      }),
+      createWindowsDirectLauncher: async () => { createCalls++; winExists = true; return { ok: true, exists: true }; },
+      removeWindowsDirectLauncher: async () => { removeCalls++; winExists = false; return { ok: true, exists: false }; },
+      revealWindowsDirectLauncher: async () => { revealCalls++; return { ok: true }; }
+    }
+  );
+
+  // 1. PR #172: sidebarRunningGroupKeepUnread subordinate toggle under Motion & Sidebar
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-beams').props.onClick();
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-row-sidebarRunningGroup'));
+  assert.equal(ui.find(tree, 'agy-setting-row-sidebarRunningGroupKeepUnread'), null, 'Subordinate toggle hidden when sidebarRunningGroup is OFF');
+  ui.find(tree, 'agy-setting-sidebarRunningGroup').props.onCheckedChange(true);
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-row-sidebarRunningGroupKeepUnread'), 'Keep unread toggle appears when sidebarRunningGroup is ON');
+  ui.find(tree, 'agy-setting-sidebarRunningGroupKeepUnread').props.onCheckedChange(true);
+  assert.deepEqual({ ...changes.at(-1) }, { sidebarRunningGroupKeepUnread: true });
+
+  // 2. PR #166: autoAllow toggle + subordinate scope & Turbo-only controls under Stats & Chat
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-row-autoAllow'));
+  assert.equal(ui.find(tree, 'agy-setting-row-autoAllowScope'), null, 'autoAllow drawer hidden when OFF');
+  ui.find(tree, 'agy-setting-autoAllow').props.onCheckedChange(true);
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-row-autoAllowScope'));
+  assert.ok(ui.find(tree, 'agy-auto-allow-scope-select-once'));
+  assert.ok(ui.find(tree, 'agy-auto-allow-scope-select-session'));
+  ui.find(tree, 'agy-auto-allow-scope-select-session').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { autoAllowScope: 'session' });
+  ui.find(tree, 'agy-setting-autoAllowTurboOnly').props.onCheckedChange(false);
+  assert.deepEqual({ ...changes.at(-1) }, { autoAllowTurboOnly: false });
+
+  // 3. PR #175: betaSidebarTitleTranslate Beta section under Advanced
+  ui.find(tree, 'agy-settings-cat-beta').props.onClick();
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-row-betaSidebarTitleTranslate'));
+  assert.equal(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'), null, 'Title translation options hidden when OFF');
+  ui.find(tree, 'agy-setting-betaSidebarTitleTranslate').props.onCheckedChange(true);
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'));
+  ui.find(tree, 'agy-beta-title-engine-select-ai').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { betaThinkingEngine: 'ai' });
+
+  // 4. Issue #168: Windows Direct Launcher inside Network Proxy section when platform === 'win32'
+  ui.find(tree, 'agy-settings-cat-accounts').props.onClick();
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-row-windowsDirectLauncher'));
+  assert.ok(ui.find(tree, 'agy-win-launcher-create'));
+  assert.equal(ui.find(tree, 'agy-win-launcher-reveal'), null);
+  assert.equal(ui.find(tree, 'agy-win-launcher-remove'), null);
+  ui.find(tree, 'agy-win-launcher-create').props.onClick();
+  await new Promise(r => setImmediate(r));
+  tree = ui.renderSettings();
+  assert.equal(createCalls, 1);
+  assert.ok(ui.find(tree, 'agy-win-launcher-reveal'));
+  assert.ok(ui.find(tree, 'agy-win-launcher-remove'));
+  assert.ok(ui.collectText(ui.find(tree, 'agy-win-launcher-feedback')).includes('Antigravity (Powertools).lnk'));
+  ui.find(tree, 'agy-win-launcher-reveal').props.onClick();
+  await new Promise(r => setImmediate(r));
+  assert.equal(revealCalls, 1);
+  ui.find(tree, 'agy-win-launcher-copy-cli').props.onClick();
+  await new Promise(r => setImmediate(r));
+  assert.equal(clipboardWrites.length, 1);
+  assert.ok(clipboardWrites[0].includes('launch-windows.mjs'));
+  ui.find(tree, 'agy-win-launcher-remove').props.onClick();
+  await new Promise(r => setImmediate(r));
+  tree = ui.renderSettings();
+  assert.equal(removeCalls, 1);
+  assert.ok(ui.find(tree, 'agy-win-launcher-create'));
+
+  // Cross-category search discovers all 4 features cleanly
+  for (const [q, expectedId] of [
+    ['auto-allow', 'agy-setting-row-autoAllow'],
+    ['unread', 'agy-setting-row-sidebarRunningGroup'],
+    ['conversation titles', 'agy-setting-row-betaSidebarTitleTranslate'],
+    ['shortcut', 'agy-setting-row-windowsDirectLauncher']
+  ]) {
+    ui.find(tree, 'agy-settings-search').props.onChange({ target: { value: q } });
+    tree = ui.renderSettings();
+    assert.ok(ui.find(tree, expectedId), `Search "${q}" must find ${expectedId}`);
+  }
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(tree)), false);
+
+  // Windows Direct Launcher is hidden on non-Windows platforms and in SSH remote windows
+  const macUi = createPanelHarness(null, { enabled: true }, { platform: 'darwin' });
+  let macTree = macUi.renderSettings();
+  macUi.find(macTree, 'agy-settings-cat-accounts').props.onClick();
+  macTree = macUi.renderSettings();
+  assert.equal(macUi.find(macTree, 'agy-setting-row-windowsDirectLauncher'), null);
+
+  const sshWinUi = createPanelHarness(null, { enabled: true }, { platform: 'win32', isRemoteSsh: true });
+  let sshWinTree = sshWinUi.renderSettings();
+  sshWinUi.find(sshWinTree, 'agy-settings-cat-accounts').props.onClick();
+  sshWinTree = sshWinUi.renderSettings();
+  assert.equal(sshWinUi.find(sshWinTree, 'agy-setting-row-windowsDirectLauncher'), null);
 });

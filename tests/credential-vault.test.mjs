@@ -2,14 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ACTIVE_TARGET,
   ACTIVE_USERNAME,
   SECRET_SERVICE,
+  SSH_VAULT_SERVICE,
   VAULT_SERVICE,
   buildMacKeychainReadScript,
   buildMacKeychainWriteScript,
@@ -20,6 +21,8 @@ import {
   extractCredentialRefreshHash,
   readSecret,
   secretTargetFor,
+  sshHostScope,
+  sshVaultTargetFor,
   vaultTargetFor,
   writeSecret
 } from '../lib/credential-vault.mjs';
@@ -898,4 +901,162 @@ test('generic secret vault fails closed with vault-unavailable across OS backend
   } finally {
     rmSync(scratchHome, { recursive: true, force: true });
   }
+});
+
+test('sshHostScope and sshVaultTargetFor isolate hosts without collisions and reject unsafe inputs', () => {
+  const routes = ['', 'one.conf', 'two.conf'].map(configFile => ({ host: 'dev', configFile }));
+  assert.equal(new Set(routes.map(route => sshVaultTargetFor(route, 'acct-1'))).size, 3);
+  assert.notEqual(sshVaultTargetFor(routes[1], 'acct-1'), sshVaultTargetFor('dev', 'acct-1'));
+  const s1 = sshHostScope('myserver');
+  const s2 = sshHostScope('alice@host-1');
+  const s3 = sshHostScope('alice_host-1');
+  assert.match(s1, /^myserver-[a-f0-9]{8}$/);
+  assert.notEqual(s2, s3);
+  assert.equal(sshVaultTargetFor('myserver', 'acct-1'), `agy-powertools:ssh:${s1}:account:acct-1`);
+  assert.equal(sshVaultTargetFor('myserver', 'acct-1', { wslDistro: 'Ubuntu' }), `agy-powertools:wsl:Ubuntu:ssh:${s1}:account:acct-1`);
+
+  for (const badHost of ['', '  ', '-oProxyCommand=calc', 'host;id', 'host\nwhoami']) {
+    assert.throws(() => sshHostScope(badHost), /SSH/);
+  }
+  assert.throws(() => sshVaultTargetFor('myserver', '../bad'), /账号标识/);
+});
+
+test('large SSH envelopes round-trip through Windows DPAPI, WSL and Linux with shared email/hash validation', t => {
+  const tokenPayload = JSON.stringify({
+    auth_method: 'oauth',
+    email: 'RemoteA@Example.com',
+    token: { access_token: 'ya29.ssh-secret-a'.repeat(150), refresh_token: '1//ssh-refresh-a' }
+  });
+  const envelope = JSON.stringify({
+    v: 1,
+    token: Buffer.from(tokenPayload, 'utf8').toString('base64'),
+    scope: Buffer.from('scope-a', 'utf8').toString('base64')
+  });
+
+  assert.ok(Buffer.byteLength(envelope) > 2560);
+  const sshEnvelopeDir = mkdtempSync(join(tmpdir(), 'agy-ssh-vault-'));
+  t.after(() => rmSync(sshEnvelopeDir, { recursive: true, force: true }));
+  const winSlots = new Map();
+  const protectedData = new Map();
+  let decryptions = 0;
+  let failDelete = false;
+  const powershell = (_cmd, args, opts) => {
+    const op = opts.env.AGY_CRED_OP;
+    const src = opts.env.AGY_CRED_SRC;
+    if (op === 'protect-envelope') {
+      assert.match(args.at(-1), /DataProtectionScope\]::CurrentUser/);
+      assert.ok(!args.at(-1).includes('ya29.ssh-secret-a'));
+      const data = Buffer.from(randomUUID(), 'utf8').toString('base64');
+      protectedData.set(data, { src, plaintext: opts.input });
+      return { status: 0, stdout: JSON.stringify({ ok: true, data }) };
+    }
+    if (op === 'unprotect-envelope') {
+      decryptions++;
+      const entry = protectedData.get(opts.input);
+      assert.equal(entry.src, src);
+      return { status: 0, stdout: JSON.stringify({ ok: true, data: entry.plaintext }) };
+    }
+    if (op === 'read') {
+      const buf = winSlots.get(src);
+      return { status: 0, stdout: JSON.stringify({ ok: true, exists: Boolean(buf), data: buf?.toString('base64') }) };
+    }
+    assert.equal(op, 'remove');
+    if (failDelete) return { status: 1, stdout: JSON.stringify({ ok: false, error: 'locked' }) };
+    winSlots.delete(src);
+    return { status: 0, stdout: '{"ok":true}' };
+  };
+  const winVault = createCredentialVault({
+    platform: 'win32',
+    sshEnvelopeDir,
+    runSpawn: powershell
+  });
+  const target = winVault.sshTargetFor('myserver', 'acct-remote-1');
+  assert.ok(target.startsWith('agy-powertools:ssh:'));
+
+  const badEmailWrite = winVault.writeTargetEnvelope(target, envelope, { expectedEmail: 'other@example.com' });
+  assert.equal(badEmailWrite.ok, false);
+  assert.equal(badEmailWrite.mismatch, true);
+  assert.deepEqual(readdirSync(sshEnvelopeDir), []);
+
+  const legacyToken = Buffer.from(JSON.stringify({ id_token_email: 'remotea@example.com' })).toString('base64');
+  const legacyEnvelope = JSON.stringify({ v: 1, token: legacyToken, scope: null });
+  winSlots.set(target, Buffer.from(legacyEnvelope));
+  assert.equal(winVault.readTargetEnvelope(target).envelope, legacyEnvelope);
+
+  const okWrite = winVault.writeTargetEnvelope(target, envelope, { expectedEmail: 'remotea@example.com' });
+  assert.equal(okWrite.ok, true);
+  assert.equal(okWrite.email, 'remotea@example.com');
+  assert.match(okWrite.hash, /^[A-F0-9]{12}$/);
+  assert.match(okWrite.refreshHash, /^[a-f0-9]{12}$/);
+  assert.equal(winVault.inspect(target).hash, okWrite.hash);
+  const beforeHas = decryptions;
+  assert.equal(winVault.has(target), true);
+  assert.equal(decryptions, beforeHas);
+  const [protectedFile] = readdirSync(sshEnvelopeDir);
+  const ciphertext = readFileSync(join(sshEnvelopeDir, protectedFile));
+  assert.equal(protectedData.get(ciphertext.toString('base64')).src, target);
+  assert.ok(!ciphertext.includes(Buffer.from(envelope)));
+
+  const badHashRead = winVault.readTargetEnvelope(target, { expectedEmail: 'remotea@example.com', expectedHash: '000000000000' });
+  assert.equal(badHashRead.ok, false);
+
+  const okRead = winVault.readTargetEnvelope(target, { expectedEmail: 'remotea@example.com', expectedHash: okWrite.hash });
+  assert.equal(okRead.ok, true);
+  assert.equal(okRead.exists, true);
+  assert.equal(okRead.envelope, envelope);
+  assert.equal(okRead.email, 'remotea@example.com');
+
+  failDelete = true;
+  assert.equal(winVault.remove(target).ok, false);
+  assert.deepEqual(readdirSync(sshEnvelopeDir), []);
+  failDelete = false;
+  assert.equal(winVault.remove(target).ok, true);
+  assert.equal(winVault.readTargetEnvelope(target).exists, false);
+  assert.deepEqual(readdirSync(sshEnvelopeDir), []);
+
+  const wslVault = createCredentialVault({
+    platform: 'linux', wsl: true, wslDistro: 'Ubuntu', sshEnvelopeDir, runSpawn: powershell
+  });
+  const wslTarget = wslVault.sshTargetFor('myserver', 'acct-remote-1');
+  assert.equal(wslVault.writeTargetEnvelope(wslTarget, envelope, { expectedEmail: 'remotea@example.com' }).ok, true);
+  assert.equal(wslVault.readTargetEnvelope(wslTarget).envelope, envelope);
+  assert.equal(winVault.readTargetEnvelope(target).exists, false);
+
+  // 2. Linux secret-tool uses SSH_VAULT_SERVICE isolated from local VAULT_SERVICE
+  const linuxStore = new Map();
+  const linuxCalls = [];
+  const linuxVault = createCredentialVault({
+    platform: 'linux',
+    wsl: false,
+    env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+    runSpawn(_cmd, args, opts) {
+      linuxCalls.push({ args, hasSecretInArgv: args.some(a => String(a).includes('ya29.ssh-secret-a')) });
+      const svc = args[args.indexOf('service') + 1];
+      const user = args[args.indexOf('username') + 1];
+      const key = `${svc}\0${user}`;
+      if (args[0] === 'store') {
+        linuxStore.set(key, Buffer.from(opts.input));
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'lookup') {
+        const val = linuxStore.get(key);
+        return val ? { status: 0, stdout: val, stderr: '' } : { status: 1, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'clear') {
+        linuxStore.delete(key);
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    }
+  });
+  const linuxTarget = linuxVault.sshTargetFor('myserver', 'acct-remote-1');
+  const lw = linuxVault.writeTargetEnvelope(linuxTarget, envelope, { expectedEmail: 'remotea@example.com' });
+  assert.equal(lw.ok, true);
+  assert.ok([...linuxStore.keys()][0].startsWith(`${SSH_VAULT_SERVICE}\0`));
+  assert.equal(linuxCalls.every(c => !c.hasSecretInArgv), true);
+  const li = linuxVault.inspect(linuxTarget);
+  assert.equal(li.exists, true);
+  assert.equal(li.email, 'remotea@example.com');
+  assert.equal(li.hash, lw.hash);
+  assert.equal(linuxVault.readTargetEnvelope(linuxTarget, { expectedEmail: 'remotea@example.com' }).envelope, envelope);
 });

@@ -110,7 +110,7 @@ test('Traditional Chinese (zh-TW) uses Taiwan IT terminology, converts UI string
   assert.equal(toZhTw('重新检查'), '重新檢查');
   assert.equal(toZhTw('已刷新至最新版本，请重新点击更新'), '已重新整理至最新版本，請重新點擊更新');
   assert.doesNotMatch(readFileSync('lib/zh-tw.mjs', 'utf8'), /'仍'\s*:\s*'仍'/);
-  const simplifiedOnly=/[万亿币种国与个为义于产仅从仓们价优会传体余侧关内写准减凑凭击划则刚创删务动区协单占却历压参发变号后听启周响唤围图圆场声处备头夹实审对导将尝尽层带帮并广库应开异强归当录径忆态总战执扩扬抢护报担拦择挂换据数断无旧时昵显暂机权条来栏树样档检汇没洁浅测浏滚满点热状独环现电监盘码确碍离积称稳筛签简类紧级线组细织终结给络绝统继续缓编缩网联脑范营补装观规视览触计订认让议记许设访证识诊试话询该详语误说请读调败账费资转轮软载较辅辑输边过运这进远违连迟适选遥邮采钟钥钮链销错键钉长闭问闲间阅队阶际险随隐静页顶项顺顿预频题额风馈驻验骤麦标彻么释谈极扫经齐绪购买维铺迁滞册办学杠盖纯纲胶脚觉脉晕译双纳飞叠]/;
+  const simplifiedOnly=/[万亿币种国与个为义于产仅从仓们价优会传体余侧关内写准减凑凭击划则刚创删务动区协单占却历压参发变号后听启周响唤围图圆场声处备头夹实审对导将尝尽层带帮并广库应开异强归当录径忆态总战执扩扬抢护报担拦择挂换据数断无旧时昵显暂机权条来栏树样档检汇没洁浅测浏滚满点热状独环现电监盘码确碍离积称稳筛签简类紧级线组细织终结给络绝统继续缓编缩网联脑范营补装观规视览触计订认让议记许设访证识诊试话询该详语误说请读调败账费资转轮软载较辅辑输边过运这进远违连迟适选遥邮采钟钥钮链销错键钉长闭问闲间阅队阶际险随隐静页顶项顺顿预频题额风馈驻验骤麦标彻么释谈极扫经齐绪购买维铺迁滞册办学杠盖纯纲胶脚觉脉晕译双纳飞叠别]/;
   for(const file of ['lib/native-i18n.js','lib/native-panels.js','lib/native-sidebar-monitor.js','lib/native-sidebar-drop.mjs','lib/native-ui.js','lib/native-beta-ai.js','lib/sidecar-ui.mjs']){
     const converted=toZhTw(readFileSync(file,'utf8')).replace(/简体中文|批准/g,'');
     const leftover=converted.match(simplifiedOnly);
@@ -1199,6 +1199,125 @@ test('v2.18.0 Powertools Subagents and Full-Screen Workspace strings localize cl
     }
     for (const obsolete of obsoleteKeys) {
       assert.equal(Object.hasOwn(pack.uiEntries, obsolete), false, `${lang}: obsolete key ${obsolete} must be removed`);
+    }
+  }
+});
+
+test('Wave 5 (v2.18.1 / PR #162/#166/#167/#168/#171/#172/#175) UI strings and dynamic templates localize cleanly across all 12 languages without forbidden dots', () => {
+  const source = readFileSync('lib/native-i18n.js', 'utf8');
+  const doc = { nodeType: 9, createTreeWalker: () => ({ nextNode: () => null }), querySelectorAll: () => [] };
+  const ctx = vm.createContext({
+    document: doc,
+    NodeFilter: { SHOW_TEXT: 4 },
+    MutationObserver: class { observe() {} disconnect() {} },
+    __agyToZhTw: toZhTw
+  });
+  vm.runInContext(source, ctx);
+  const { uiText } = ctx.__agyI18n;
+  const forbiddenDot = /[\u00b7\u2022\u2027\u30fb]/u;
+
+  const staticPairs = [
+    ['完整视图', '完整檢視', 'Full view'],
+    ['项目用量统计', '專案用量統計', 'Project usage'],
+    ['未归属项目', '未歸屬專案', 'Unassigned'],
+    ['返回全部项目', '返回全部專案', 'Back to all projects'],
+    ['会话', '會話', 'Sessions'],
+    ['次', '次', 'req'],
+    ['当前 SSH 主机', '目前 SSH 主機', 'this SSH host'],
+    ['正在切换并重连…', '正在切換並重連…', 'Switching & reconnecting…'],
+    ['当前或后台仍有会话正在执行，添加账号完成后的远端重启与重连会中断进行中的生成。建议等待完成或先停止后再添加。', '目前或背景仍有會話正在執行，新增帳號完成後的遠端重啟與重連會中斷進行中的生成。建議等待完成或先停止後再新增。', 'An active or background conversation is still running. Reconnecting after sign-in will interrupt in-progress generation.'],
+    ['远端账号凭据已切换，请重新连接或重开当前 SSH 窗口生效。', '遠端帳號憑證已切換，請重新連接或重開目前 SSH 視窗生效。', 'Remote credentials switched. Please reconnect or reopen this SSH window to apply.'],
+    ['新远端账号凭据已保存，请重新连接或重开当前 SSH 窗口生效。', '新遠端帳號憑證已儲存，請重新連接或重開目前 SSH 視窗生效。', 'New remote account credential saved. Please reconnect or reopen this SSH window to apply.'],
+    ['当前 SSH 远端主机不支持文件型凭据切换，上方仅展示当前远端登录账号的实时额度。', '目前 SSH 遠端主機不支援檔案型憑證切換，上方僅展示目前遠端登入帳號的實時額度。', 'Remote multi-account switching is unavailable on this SSH host; only the active remote account quota is shown above.'],
+    ['当前远端账号 5 小时或周限额用尽时，自动切换到剩余额度最充足的已启用远端账号并重连 SSH 窗口', '目前遠端帳號 5 小時或週限額用盡時，自動切換到剩餘額度最充足的已啟用遠端帳號並重連 SSH 視窗', 'Auto-switch to the best enabled remote account and reconnect this SSH window when quota runs out'],
+    ['远端账号凭证已切换，请重连 SSH 窗口', '遠端帳號憑證已切換，請重連 SSH 視窗', 'Remote account switched; reconnect required'],
+    ['请重新连接或重开当前 SSH 窗口使新账号生效。', '請重新連接或重開目前 SSH 視窗使新帳號生效。', 'Please reconnect or reopen this SSH window for the new account to take effect.'],
+    ['已在桌面创建 Antigravity (Powertools).lnk，双击即可直接启动并应用当前代理配置。', '已在桌面建立 Antigravity (Powertools).lnk，雙擊即可直接啟動並應用目前代理配置。', 'Created Antigravity (Powertools).lnk on your Desktop. Double-click to launch directly with your proxy settings.'],
+    ['创建桌面快捷方式失败，请确认已安装 Antigravity 与 Node.js。', '建立桌面捷徑失敗，請確認已安裝 Antigravity 與 Node.js。', 'Failed to create desktop shortcut. Ensure Antigravity and Node.js are installed.'],
+    ['已删除桌面快捷方式 Antigravity (Powertools).lnk。', '已刪除桌面捷徑 Antigravity (Powertools).lnk。', 'Deleted desktop shortcut Antigravity (Powertools).lnk.'],
+    ['删除桌面快捷方式失败。', '刪除桌面捷徑失敗。', 'Failed to delete desktop shortcut.'],
+    ['无法在文件资源管理器中定位快捷方式。', '無法在檔案總管中定位捷徑。', 'Could not reveal shortcut in File Explorer.'],
+    ['已复制直启命令，可用于终端或自定义快捷方式。', '已複製直啟命令，可用於終端或自訂捷徑。', 'Launch command copied for Terminal or custom shortcuts.'],
+    ['Windows 一次直启快捷方式', 'Windows 一次直啟捷徑', 'Windows direct-launch shortcut'],
+    ['在桌面创建 Antigravity (Powertools).lnk，双击一次直启并直接带入独立代理与调试端口，避免无 TUN 冷启动后再重启。', '在桌面建立 Antigravity (Powertools).lnk，雙擊一次直啟並直接帶入獨立代理與除錯端口，避免無 TUN 冷啟動後再重啟。', 'Create Antigravity (Powertools).lnk on your Desktop to launch directly with application proxy and debug flags in one step, avoiding a cold-start relaunch without TUN.'],
+    ['创建桌面快捷方式', '建立桌面捷徑', 'Create desktop shortcut'],
+    ['在资源管理器中显示', '在檔案總管中顯示', 'Show in Explorer'],
+    ['删除快捷方式', '刪除捷徑', 'Delete shortcut'],
+    ['未读', '未讀', 'Unread'],
+    ['未读 / 进行中', '未讀 / 進行中', 'Unread / Running'],
+    ['在顶部分组保留未读会话', '在頂部分組保留未讀會話', 'Keep unread chats in top group'],
+    ['后台完成尚未查看或手动标记未读的会话会留在顶部分组，查看已读后自动移出。', '背景完成尚未查看或手動標記未讀的會話會留在頂部分組，查看已讀後自動移出。', 'Keep finished unread or manually marked-unread chats in the top group until viewed.'],
+    ['调整监控分组高度', '調整監控分組高度', 'Resize monitor group height'],
+    ['拖拽调整高度，双击恢复默认', '拖曳調整高度，雙擊恢復預設', 'Drag to resize height; double-click to reset'],
+    ['自动允许权限审批', '自動允許權限審批', 'Auto-allow permission prompts'],
+    ['默认关闭。开启后自动放行命令与子智能体的权限审批弹窗（不会误点普通问答或全局永久授权）。', '預設關閉。開啟後自動放行命令與子智能體的權限審批彈窗（不會誤點普通問答或全局永久授權）。', 'Disabled by default. Automatically approves command and subagent permission prompts without clicking normal questions or global rules.'],
+    ['默认允许范围', '預設允許範圍', 'Default allow scope'],
+    ['选择自动允许时优先选中的授权范围；当前弹窗无会话级选项时自动回退到仅本次允许。', '選擇自動允許時優先選中的授權範圍；目前彈窗無會話級選項時自動回退到僅本次允許。', 'Choose which approval scope to pick first; falls back to Allow this time when no conversation option exists.'],
+    ['仅本次允许（推荐）', '僅本次允許（推薦）', 'Allow this time (recommended)'],
+    ['本会话始终允许', '本會話始終允許', 'Always allow in conversation'],
+    ['仅在 Turbo 模式下生效', '僅在 Turbo 模式下生效', 'Only in Turbo mode'],
+    ['开启后仅当当前会话处于 Turbo 模式时自动允许；关闭后所有权限模式均会自动允许。', '開啟後僅當目前會話處於 Turbo 模式時自動允許；關閉後所有權限模式均會自動允許。', 'Only auto-allow while the active conversation is in Turbo mode; turn off to auto-allow in all modes.'],
+    ['新会话标题自动翻译', '新會話標題自動翻譯', 'Auto-translate new conversation titles'],
+    ['默认关闭。开启后将后续新建会话自动生成的外语标题翻译为当前界面语言并直接重命名，不影响已有历史会话，也不占用本地缓存。', '預設關閉。開啟後將後續新增會話自動生成的外語標題翻譯為目前介面語言並直接重新命名，不影響已有歷史會話，也不佔用本機快取。', 'Disabled by default. Translates auto-generated non-target-language titles of newly created conversations into your UI language and renames them directly, without modifying existing conversations or using the local cache.']
+  ];
+
+  const dynamicSamples = [
+    ['展开全部 12 个项目', '展開全部 12 個專案', 'Show all 12 projects', ['12']],
+    ['切换会停止远端 prod-box 上共享这份凭据的 language_server，其他共享凭据的 SSH 窗口也可能中断。凭据更新后会尝试重连当前窗口，聊天记录会保留。', '切換會停止遠端 prod-box 上共享這份憑證的 language_server，其他共享憑證的 SSH 視窗也可能中斷。憑證更新後會嘗試重連目前視窗，聊天記錄會保留。', 'Switching stops language servers that share this credential on prod-box and can interrupt their SSH windows. After updating the credential, Powertools will try to reconnect this window. Chats are preserved.', ['prod-box']],
+    ['将先在本机系统凭据管理器中加密备份远端主机（prod-box）当前账号的登录状态，随后拉起 Antigravity 官方 Google 登录流程。登录完成后会重启远端 language_server 并重连当前 SSH 窗口生效，与本机账号完全隔离。', '將先在本機系統憑證管理器中加密備份遠端主機（prod-box）目前帳號的登入狀態，隨後拉起 Antigravity 官方 Google 登入流程。登入完成後會重啟遠端 language_server 並重連目前 SSH 視窗生效，與本機帳號完全隔離。', 'Your current remote credential for prod-box will be backed up encrypted in your local OS keyring first, then Antigravity will open the official Google sign-in flow. Afterward, the remote language_server restarts and this SSH window reconnects cleanly, isolated from local accounts.', ['prod-box']],
+    ['远端凭据已切换至 alice@example.com，请重新连接或重开当前 SSH 窗口生效', '遠端憑證已切換至 alice@example.com，請重新連接或重開目前 SSH 視窗生效', 'Remote credentials switched to alice@example.com. Please reconnect or reopen this SSH window to apply.', ['alice@example.com']],
+    ['远端凭据已切换至 alice@example.com，正在重连 SSH 窗口生效', '遠端憑證已切換至 alice@example.com，正在重連 SSH 視窗生效', 'Remote credentials switched to alice@example.com. Reconnecting SSH window.', ['alice@example.com']],
+    ['已保存远端账号 alice@example.com，请重新连接或重开当前 SSH 窗口生效', '已儲存遠端帳號 alice@example.com，請重新連接或重開目前 SSH 視窗生效', 'Saved remote account alice@example.com. Please reconnect or reopen this SSH window to apply.', ['alice@example.com']],
+    ['已保存远端账号 alice@example.com，正在重连 SSH 窗口生效', '已儲存遠端帳號 alice@example.com，正在重連 SSH 視窗生效', 'Saved remote account alice@example.com. Reconnecting SSH window.', ['alice@example.com']],
+    ['本步输入缓存复用 80%，新增 20%', '本步輸入快取複用 80%，新增 20%', 'Step input cache 80% cached, 20% new', ['80%', '20%']]
+  ];
+
+  // Verify zh-TW terminology and simplified glyph cleanup (including 别 -> 別)
+  assert.equal(toZhTw('识别粘贴的 SSH 命令'), '識別貼上的 SSH 命令');
+  assert.doesNotMatch(readFileSync('lib/zh-tw.mjs', 'utf8'), forbiddenDot);
+  assert.doesNotMatch(readFileSync('tests/i18n.test.mjs', 'utf8'), forbiddenDot);
+
+  for (const [zh, tw, en] of staticPairs) {
+    assert.equal(uiText(zh, en, 'zh-CN'), zh);
+    assert.equal(uiText(zh, en, 'zh-TW'), tw);
+    assert.equal(uiText(zh, en, 'en'), en);
+    assert.doesNotMatch(zh, forbiddenDot);
+    assert.doesNotMatch(tw, forbiddenDot);
+    assert.doesNotMatch(en, forbiddenDot);
+  }
+  for (const [zh, tw, en] of dynamicSamples) {
+    assert.equal(uiText(zh, en, 'zh-CN'), zh);
+    assert.equal(uiText(zh, en, 'zh-TW'), tw);
+    assert.equal(uiText(zh, en, 'en'), en);
+    assert.doesNotMatch(zh, forbiddenDot);
+    assert.doesNotMatch(tw, forbiddenDot);
+    assert.doesNotMatch(en, forbiddenDot);
+  }
+
+  for (const lang of packLanguages) {
+    const pack = getLocalePack(lang);
+    ctx.__agyLocalePack = pack;
+    for (const [zh, , en] of staticPairs) {
+      assert.ok(Object.hasOwn(pack.uiEntries, en) && pack.uiEntries[en]?.trim(), `${lang}: missing uiEntries[${en}]`);
+      const rendered = uiText(zh, en, lang);
+      assert.equal(rendered, pack.uiEntries[en], `${lang}: uiText mismatch for ${en}`);
+      if (!(lang === 'fr' && en === 'Sessions')) {
+        assert.notEqual(rendered, en, `${lang}: untranslated ${en}`);
+      }
+      assert.doesNotMatch(rendered, forbiddenDot, `${lang}: forbidden dot in ${en}`);
+    }
+    for (const [zh, , en, tokens] of dynamicSamples) {
+      const rendered = uiText(zh, en, lang);
+      assert.notEqual(rendered, en, `${lang}: raw English leak for ${en}`);
+      for (const token of tokens) {
+        assert.ok(rendered.includes(token), `${lang}: missing ${token} in ${rendered}`);
+      }
+      assert.doesNotMatch(rendered, /\$\d/, `${lang}: raw placeholder in ${rendered}`);
+      assert.doesNotMatch(rendered, forbiddenDot, `${lang}: forbidden dot in ${rendered}`);
+    }
+    if (lang === 'ru') {
+      assert.equal(uiText('展开全部 12 个项目', 'Show all 12 projects', 'ru'), 'Показать все 12 проектов');
+      assert.equal(uiText('展开全部 22 个项目', 'Show all 22 projects', 'ru'), 'Показать все 22 проекта');
     }
   }
 });

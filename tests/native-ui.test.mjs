@@ -2340,11 +2340,17 @@ test('long-conversation polling skips ring re-renders, completed response fiber 
   p.context.__agyPowertools.dispose();
 });
 
-test('SSH remote window hides local AccountSwitcher, preserves native settings button, and skips accounts.syncActive (Issue #57)', async () => {
+test('SSH remote window mounts remote AccountSwitcher, syncs per-host accounts, forwards windowStartedAtMs/accountKey, handles autoSwitchDeferred & SSH reconnect (PR #171)', async () => {
   const p = page(true);
   p.context.sshRemote = { kind: 'ssh', host: 'devbox' };
+  p.context.performance = { timeOrigin: 1730000123456.78 };
+  p.context.location.pathname = '/c/ssh-conv-1';
   const calls = [];
+  const reconnectCalls = [];
   let mountedSwitcher = 0;
+  let capturedEnv = null;
+  let quotaRemaining = 0.5;
+  let autoSwitchCandidateReply = { autoSwitchDeferred: true, candidates: [], cooldownRemainingMs: 0 };
   const settingsParent = { children: [], insertBefore(n) { n.isConnected = true; this.children.push(n); } };
   const settingsBtn = { isConnected: true, parentElement: settingsParent, nextSibling: null };
   p.document.querySelector = sel => sel === '[data-testid="settings-button"]' ? settingsBtn : null;
@@ -2356,28 +2362,136 @@ test('SSH remote window hides local AccountSwitcher, preserves native settings b
       };
     }
   };
-  p.context.__agyPanels = () => ({ Page: () => null, Sidebar: () => null, AccountSwitcher: () => null, dispose() {} });
+  p.context.__agyPanels = env => {
+    capturedEnv = env;
+    return { Page: () => null, Sidebar: () => null, AccountSwitcher: () => null, dispose() {} };
+  };
+  let currentCap = { email: 'Remote@Example.com', name: 'Remote User' };
   p.context.__agyNativeAdapter.installPage = () => true;
-  p.context.__agyNativeAdapter.capabilities = () => ({ email: 'remote@example.com', name: 'Remote User' });
+  p.context.__agyNativeAdapter.capabilities = () => currentCap;
+  p.context.__agyNativeAdapter.startAccountLogin = async () => {
+    currentCap = { email: 'remote3@example.com', name: 'Remote Three' };
+  };
+  p.context.__agyNativeAdapter.reconnectSshWindow = async (host, opts) => {
+    reconnectCalls.push({ host, opts });
+    return { reconnected: false, manualReconnectRequired: true };
+  };
   p.context.__agyNativeAdapter.service = () => ({
-    retrieveUserQuotaSummary: async () => ({ response: { groups: [] } })
+    retrieveUserQuotaSummary: async () => ({
+      response: {
+        groups: [{
+          displayName: 'Gemini Models',
+          buckets: [{ bucketId: 'g-5h', window: '5h', remaining: { case: 'remainingFraction', value: quotaRemaining }, resetTime: null }]
+        }]
+      }
+    })
   });
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
-    calls.push(req.method);
+    calls.push(req);
     queueMicrotask(() => {
-      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, { enabled: true, multiAccount: true, accountSwitcher: true });
-      else p.context.__agyPowertoolsReceive(req.id, { ok: true, estimates: [] });
+      if (req.method === 'settings.get') {
+        p.context.__agyPowertoolsReceive(req.id, { enabled: true, multiAccount: true, accountSwitcher: true, autoSwitchAccount: true });
+      } else if (req.method === 'accounts.list' || req.method === 'accounts.syncActive') {
+        p.context.__agyPowertoolsReceive(req.id, {
+          isRemoteSsh: true,
+          sshHost: 'devbox',
+          sshManaged: true,
+          remoteCredentialMode: 'oauth-standalone',
+          canRecordQuota: true,
+          confirmedQuotaEmail: 'confirmed-remote@example.com',
+          vaultSupported: true,
+          activeId: 'ssh-1',
+          accounts: [
+            { id: 'ssh-1', email: 'remote@example.com', name: 'Remote User', hasCredential: true, groups: [] },
+            { id: 'ssh-2', email: 'remote2@example.com', name: 'Remote Two', hasCredential: true, groups: [] }
+          ]
+        });
+      } else if (req.method === 'accounts.autoSwitchCandidate') {
+        p.context.__agyPowertoolsReceive(req.id, autoSwitchCandidateReply);
+      } else if (req.method === 'accounts.switch') {
+        p.context.__agyPowertoolsReceive(req.id, {
+          ok: true,
+          isRemoteSsh: true,
+          sshHost: 'devbox',
+          sshManaged: true,
+          sshReconnectRequired: true,
+          sshUsesCustomConfig: false,
+          relaunching: false,
+          account: { id: 'ssh-2', email: 'remote2@example.com', name: 'Remote Two' },
+          activeId: 'ssh-2',
+          accounts: [
+            { id: 'ssh-1', email: 'remote@example.com', name: 'Remote User', hasCredential: true, groups: [] },
+            { id: 'ssh-2', email: 'remote2@example.com', name: 'Remote Two', hasCredential: true, groups: [] }
+          ],
+          vaultSupported: true
+        });
+      } else if (req.method === 'accounts.prepareAdd') {
+        p.context.__agyPowertoolsReceive(req.id, { ok: true, prevCredHash: 'h1', prevRefreshHash: 'r1' });
+      } else if (req.method === 'accounts.completeAdd') {
+        p.context.__agyPowertoolsReceive(req.id, {
+          ok: true,
+          isRemoteSsh: true,
+          sshHost: 'devbox',
+          sshManaged: true,
+          sshReconnectRequired: true,
+          sshUsesCustomConfig: true,
+          account: { id: 'ssh-3', email: 'remote3@example.com', name: 'Remote Three' },
+          activeId: 'ssh-3',
+          accounts: [
+            { id: 'ssh-1', email: 'remote@example.com', name: 'Remote User', hasCredential: true, groups: [] },
+            { id: 'ssh-2', email: 'remote2@example.com', name: 'Remote Two', hasCredential: true, groups: [] },
+            { id: 'ssh-3', email: 'remote3@example.com', name: 'Remote Three', hasCredential: true, groups: [] }
+          ],
+          vaultSupported: true
+        });
+      } else p.context.__agyPowertoolsReceive(req.id, { ok: true, estimates: [] });
     });
   };
-  p.context.__agyInitialSettings = { enabled: true, multiAccount: true, accountSwitcher: true };
+  p.context.__agyInitialSettings = { enabled: true, multiAccount: true, accountSwitcher: true, autoSwitchAccount: true };
   vm.runInContext(source, p.context);
-  await new Promise(r => setTimeout(r, 25));
+  await new Promise(r => setTimeout(r, 40));
 
-  assert.equal(p.document.documentElement.hasAttribute('data-agy-account-switcher'), false);
-  assert.equal(mountedSwitcher, 0);
-  assert.equal(calls.includes('accounts.syncActive'), false);
-  assert.equal(calls.includes('accounts.list'), false);
+  assert.equal(p.document.documentElement.hasAttribute('data-agy-account-switcher'), true);
+  assert.ok(mountedSwitcher >= 1);
+  assert.equal(calls.some(c => c.method === 'accounts.list'), true);
+  assert.equal(calls.some(c => c.method === 'accounts.syncActive'), true);
+  assert.equal(p.context.__agyPowertools.accounts?.sshHost, 'devbox');
+  assert.equal(p.context.__agyPowertools.accounts?.sshManaged, true);
+  assert.equal(p.context.__agyPowertools.accounts?.remoteCredentialMode, 'oauth-standalone');
+
+  // Verify windowStartedAtMs is floored performance.timeOrigin across state/dashboard/quota.observe/accounts.syncActive
+  await capturedEnv.loadDashboard(true);
+  const stateReq = calls.find(c => c.method === 'state');
+  const dashReq = calls.find(c => c.method === 'dashboard');
+  const syncReq = calls.find(c => c.method === 'accounts.syncActive');
+  const obsReq = calls.find(c => c.method === 'quota.observe');
+  assert.equal(stateReq?.windowStartedAtMs, 1730000123456);
+  assert.equal(stateReq?.accountKey, 'remote@example.com');
+  assert.equal(dashReq?.windowStartedAtMs, 1730000123456);
+  assert.equal(syncReq?.windowStartedAtMs, 1730000123456);
+  assert.equal(obsReq?.windowStartedAtMs, 1730000123456);
+  assert.equal(obsReq?.accountKey, 'confirmed-remote@example.com');
+
+  // Depleted SSH quota with sshManaged=true queries autoSwitchCandidate and respects autoSwitchDeferred
+  quotaRemaining = 0;
+  await capturedEnv.refreshAccountQuotas('ssh-1');
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(calls.some(c => c.method === 'accounts.autoSwitchCandidate'), true);
+  assert.equal(calls.some(c => c.method === 'accounts.switch'), false);
+
+  // Manual SSH switch triggers reconnectSshWindow with allowHostConnect=true when sshUsesCustomConfig=false
+  const switchRes = await capturedEnv.switchAccount('ssh-2');
+  assert.equal(switchRes.sshReconnectRequired, true);
+  assert.equal(switchRes.manualReconnectRequired, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(reconnectCalls)), [{ host: 'devbox', opts: { allowHostConnect: true } }]);
+
+  // startAddAccount on SSH triggers reconnectSshWindow with allowHostConnect=false when sshUsesCustomConfig=true
+  const addRes = await capturedEnv.startAddAccount('Remote 3');
+  assert.equal(addRes.sshReconnectRequired, true);
+  assert.equal(addRes.manualReconnectRequired, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(reconnectCalls.at(-1))), { host: 'devbox', opts: { allowHostConnect: false } });
+
   p.context.__agyPowertools.dispose();
 });
 
@@ -2621,13 +2735,12 @@ test('native-ui retries applyOptions after transient boot failure and re-applies
   ctx.__agyPowertools.dispose();
 });
 
-test('management Page keeps header and tabs sticky on scroll, toggles scrolled border, and resets scroll on tab switch', () => {
+test('management Page scrolls within its tab viewport, keeps its header fixed, and resets scroll on tab switch', () => {
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
   const styles = [];
   const states = [];
   const refs = [];
   const effects = [];
-  const resizeObservers = [];
   let stateIdx = 0;
   let refIdx = 0;
   const React = {
@@ -2648,22 +2761,10 @@ test('management Page keeps header and tabs sticky on scroll, toggles scrolled b
     useSyncExternalStore: (_, getSnap) => getSnap()
   };
   const wrapTag = name => ({ children, ...p }) => React.createElement(name, p, ...(Array.isArray(children) ? children : [children]));
-  let wrapHeight = 66.4;
   const ctx = vm.createContext({
     React,
     Intl,
     URL,
-    ResizeObserver: class MockResizeObserver {
-      constructor(cb) {
-        this.cb = cb;
-        this.observed = [];
-        this.disconnected = false;
-        resizeObservers.push(this);
-      }
-      observe(el) { this.observed.push(el); }
-      disconnect() { this.disconnected = true; }
-      trigger() { this.cb([{ target: this.observed[0] }], this); }
-    },
     document: {
       createElement: tag => ({ tagName: tag, dataset: {}, textContent: '', remove() {} }),
       head: { append: node => styles.push(node) }
@@ -2709,14 +2810,14 @@ test('management Page keeps header and tabs sticky on scroll, toggles scrolled b
 
   assert.equal(styles.length, 1);
   const css = styles[0].textContent;
-  assert.match(css, /\.pt-header-wrap\{[^}]*position:sticky;top:0;z-index:20;/);
+  assert.match(css, /\.pt-header-wrap\{[^}]*position:relative;z-index:20;/);
   assert.match(css, /\.pt-header-wrap\[data-scrolled\]\{border-bottom-color:var\(--border\)\}/);
   assert.match(css, /\.pt-page\[data-sticky-filter=true\] \.pt-header-wrap\[data-scrolled\]\{border-bottom-color:transparent\}/);
-  assert.match(css, /\.pt-page \.pt-filter-bar\{[^}]*position:sticky;top:calc\(var\(--pt-header-h,66px\) - 1px\);z-index:19;[^}]*backdrop-filter:blur\(8px\);/);
+  assert.match(css, /\.pt-page \.pt-filter-bar\{position:sticky;top:0;z-index:19;background:var\(--background\);padding:16px 4px 12px;margin:0 -4px;/);
   assert.match(css, /\.pt-page\[data-sticky-filter=true\]\[data-scrolled\] \.pt-filter-bar\{border-bottom-color:var\(--border\)\}/);
   assert.doesNotMatch(css, /\[data-scrolled=true\]/);
-  assert.match(css, /\.pt-page\{[^}]*scroll-padding-top:76px;/);
-  assert.match(css, /\.pt-page\[data-sticky-filter=true\]\{scroll-padding-top:calc\(var\(--pt-header-h,66px\) \+ 64px\)\}/);
+  assert.match(css, /\.pt-page\{[^}]*grid-template-rows:auto minmax\(0,1fr\);overflow:clip;/);
+  assert.match(css, /\.pt-page\[data-sticky-filter=true\] \.pt-content\{padding-top:0;scroll-padding-top:64px\}/);
   assert.doesNotMatch(css, /\.pt-qp[^{]*\.pt-filter-bar/);
 
   stateIdx = 0;
@@ -2733,19 +2834,17 @@ test('management Page keeps header and tabs sticky on scroll, toggles scrolled b
 
   const pageListeners = new Map();
   const pageAttrs = new Map();
-  const cssVars = new Map();
   const pageEl = {
-    scrollTop: 0,
-    style: {
-      setProperty: (k, v) => cssVars.set(k, v),
-      getPropertyValue: k => cssVars.get(k) || ''
-    },
     toggleAttribute: (name, force) => {
       if (force === undefined ? !pageAttrs.has(name) : force) pageAttrs.set(name, '');
       else pageAttrs.delete(name);
     },
     hasAttribute: name => pageAttrs.has(name),
-    getAttribute: name => pageAttrs.has(name) ? pageAttrs.get(name) : null,
+    getAttribute: name => pageAttrs.has(name) ? pageAttrs.get(name) : null
+  };
+  const contentEl = {
+    scrollTop: 0,
+    removeAttribute() {},
     addEventListener: (type, fn) => {
       if (!pageListeners.has(type)) pageListeners.set(type, []);
       pageListeners.get(type).push(fn);
@@ -2758,7 +2857,6 @@ test('management Page keeps header and tabs sticky on scroll, toggles scrolled b
   };
   const wrapAttrs = new Map();
   const headerWrapEl = {
-    getBoundingClientRect: () => ({ height: wrapHeight }),
     toggleAttribute: (name, force) => {
       if (force === undefined ? !wrapAttrs.has(name) : force) wrapAttrs.set(name, '');
       else wrapAttrs.delete(name);
@@ -2768,34 +2866,27 @@ test('management Page keeps header and tabs sticky on scroll, toggles scrolled b
   };
   tree.props.ref.current = pageEl;
   headerWrap.props.ref.current = headerWrapEl;
+  content.props.ref.current = contentEl;
 
   const cleanups = effects.map(e => e.fn()).filter(fn => typeof fn === 'function');
   assert.equal(pageListeners.get('scroll')?.length, 1);
-  assert.equal(resizeObservers.length, 1);
-  assert.deepEqual(resizeObservers[0].observed, [headerWrapEl]);
-  assert.equal(cssVars.get('--pt-header-h'), '66px');
   assert.equal(pageEl.hasAttribute('data-scrolled'), false);
   assert.equal(headerWrapEl.hasAttribute('data-scrolled'), false);
 
-  // ResizeObserver updates --pt-header-h when header wraps at narrow widths
-  wrapHeight = 104.2;
-  resizeObservers[0].trigger();
-  assert.equal(cssVars.get('--pt-header-h'), '104px');
-
-  pageEl.scrollTop = 48;
+  contentEl.scrollTop = 48;
   for (const fn of pageListeners.get('scroll')) fn();
   assert.equal(pageEl.hasAttribute('data-scrolled'), true);
   assert.equal(pageEl.getAttribute('data-scrolled'), '');
   assert.equal(headerWrapEl.hasAttribute('data-scrolled'), true);
   assert.equal(headerWrapEl.getAttribute('data-scrolled'), '');
 
-  pageEl.scrollTop = 2;
+  contentEl.scrollTop = 2;
   for (const fn of pageListeners.get('scroll')) fn();
   assert.equal(pageEl.hasAttribute('data-scrolled'), false);
   assert.equal(headerWrapEl.hasAttribute('data-scrolled'), false);
 
   // Switching tabs resets scrollTop and clears data-scrolled on both page and headerWrap
-  pageEl.scrollTop = 120;
+  contentEl.scrollTop = 120;
   for (const fn of pageListeners.get('scroll')) fn();
   assert.equal(pageEl.hasAttribute('data-scrolled'), true);
   assert.equal(headerWrapEl.hasAttribute('data-scrolled'), true);
@@ -2807,7 +2898,7 @@ test('management Page keeps header and tabs sticky on scroll, toggles scrolled b
   assert.ok(requestsBtn);
   requestsBtn.props.onClick();
   assert.equal(states[0], 'requests');
-  assert.equal(pageEl.scrollTop, 0);
+  assert.equal(contentEl.scrollTop, 0);
   assert.equal(pageEl.hasAttribute('data-scrolled'), false);
   assert.equal(headerWrapEl.hasAttribute('data-scrolled'), false);
 
@@ -2869,7 +2960,6 @@ test('management Page keeps header and tabs sticky on scroll, toggles scrolled b
 
   for (const cleanup of cleanups) cleanup();
   assert.equal(pageListeners.get('scroll')?.length, 0);
-  assert.equal(resizeObservers[0].disconnected, true);
   panels.dispose();
 });
 
@@ -5203,15 +5293,13 @@ test('duration carries >= 1h, tokens carry >= 1e9 to B and format zh 万/亿/萬
   p.context.__agyPowertools.dispose();
 });
 
-test('QuickPopover keeps full 940px width when space remains on the left and tracks anchor space across resizes', () => {
+test('QuickPopover tracks available width and preserves its content and width during dismissal', () => {
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
   const styles = [];
   const states = [];
   const effects = [];
   const resizeObservers = [];
-  const rootProps = new Map();
   const winListeners = new Map();
-  let setPropCalls = 0;
   let stateIdx = 0;
   let quickEnabled = true;
 
@@ -5268,13 +5356,7 @@ test('QuickPopover keeps full 940px width when space remains on the left and tra
       createElement: tag => ({ tagName: tag, dataset: {}, textContent: '', remove() {} }),
       head: { append: node => styles.push(node) },
       body: { nodeName: 'BODY' },
-      documentElement: {
-        style: {
-          getPropertyValue: name => rootProps.get(name) || '',
-          setProperty: (name, value) => { setPropCalls++; rootProps.set(name, String(value)); },
-          removeProperty: name => { rootProps.delete(name); }
-        }
-      }
+      documentElement: {}
     },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     __agyDashboard: {
@@ -5316,86 +5398,87 @@ test('QuickPopover keeps full 940px width when space remains on the left and tra
   assert.doesNotMatch(css, /\.pt-qp-pop\{[^}]*64vw/);
   assert.match(css, /\.pt-qp-pop\{[^}]*width:min\(940px,var\(--pt-qp-max-w,calc\(100vw - 24px\)\)\)!important;max-width:calc\(100vw - 24px\)!important;/);
 
-  const renderAndRunEffects = () => {
+  const render = () => {
     stateIdx = 0;
     effects.length = 0;
     const tree = panels.QuickPopover();
     if (tree?.props?.ref) tree.props.ref(anchorEl);
+    return tree;
+  };
+  const renderAndRunEffects = () => {
+    const tree = render();
     const cleanups = effects.map(e => e.fn()).filter(fn => typeof fn === 'function');
     return { tree, cleanups };
   };
+  const popupOf = tree => tree.children[0].children[1];
+  const popupWidth = () => popupOf(render()).props.style['--pt-qp-max-w'];
 
   // Closed by default: no width variable or resize listener active
   let pass = renderAndRunEffects();
-  assert.equal(rootProps.has('--pt-qp-max-w'), false);
+  assert.equal(popupWidth(), undefined);
   assert.equal(winListeners.get('resize')?.size || 0, 0);
 
   // Opening at 1024px window keeps 971px available width so min(940px, 971px) stays at full 940px
   pass.tree.children[0].props.onOpenChange(true);
-  assert.equal(rootProps.get('--pt-qp-max-w'), '971px');
+  assert.equal(popupWidth(), '971px');
   for (const fn of pass.cleanups) fn();
   pass = renderAndRunEffects();
-  assert.equal(rootProps.get('--pt-qp-max-w'), '971px');
+  assert.equal(popupWidth(), '971px');
   assert.equal(winListeners.get('resize')?.size, 1);
 
-  // Redundant trigger at same dimensions avoids duplicate setProperty writes
-  const callsBeforeSameSize = setPropCalls;
+  // Re-observing the same geometry preserves the existing width
   resizeObservers.at(-1).trigger();
-  assert.equal(setPropCalls, callsBeforeSameSize);
+  assert.equal(popupWidth(), '971px');
 
   // Shrinking to 960px (half-screen) caps to 907px (rect.right - 12px left margin) rather than 64vw (614px)
   innerWidth = 960;
   anchorRect = { left: 891, right: 919, top: 38, bottom: 66, width: 28, height: 28 };
   for (const fn of winListeners.get('resize')) fn();
-  assert.equal(rootProps.get('--pt-qp-max-w'), '907px');
+  assert.equal(popupWidth(), '907px');
 
   // Expanding back to wide 1728px updates available width to 1674px (so min(940px, 1674px) returns to 940px)
   innerWidth = 1728;
   anchorRect = { left: 1658, right: 1686, top: 38, bottom: 66, width: 28, height: 28 };
   resizeObservers.at(-1).trigger();
-  assert.equal(rootProps.get('--pt-qp-max-w'), '1674px');
+  assert.equal(popupWidth(), '1674px');
 
   // Left-half anchor edge case prefers larger right-side space instead of collapsing against left margin
   innerWidth = 1000;
   anchorRect = { left: 20, right: 48, top: 38, bottom: 66, width: 28, height: 28 };
   resizeObservers.at(-1).trigger();
-  assert.equal(rootProps.get('--pt-qp-max-w'), '968px');
+  assert.equal(popupWidth(), '968px');
 
   // Disconnected or zero-size anchor skips overwriting
   anchorRect = { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
   resizeObservers.at(-1).trigger();
-  assert.equal(rootProps.get('--pt-qp-max-w'), '968px');
+  assert.equal(popupWidth(), '968px');
   anchorConnected = false;
   anchorRect = { left: 955, right: 983, top: 38, bottom: 66, width: 28, height: 28 };
   resizeObservers.at(-1).trigger();
-  assert.equal(rootProps.get('--pt-qp-max-w'), '968px');
+  assert.equal(popupWidth(), '968px');
 
-  // Closing cleans up --pt-qp-max-w, listeners, and observers
+  // The native primitive keeps the card visible until its exit animation ends
   anchorConnected = true;
   pass.tree.children[0].props.onOpenChange(false);
   for (const fn of pass.cleanups) fn();
   pass = renderAndRunEffects();
-  assert.equal(rootProps.has('--pt-qp-max-w'), false);
+  assert.equal(pass.tree.children[0].props.open, false);
+  assert.equal(popupWidth(), '968px');
+  assert.equal(popupOf(pass.tree).children[0].props.className, 'pt-qp');
   assert.equal(winListeners.get('resize')?.size || 0, 0);
   assert.equal(resizeObservers.every(ro => ro.disconnected), true);
 
-  // Disabling titlebarQuickPanel while open clears --pt-qp-max-w
+  // Reopening measures the current anchor before presenting the card
   pass.tree.children[0].props.onOpenChange(true);
   for (const fn of pass.cleanups) fn();
   pass = renderAndRunEffects();
-  assert.equal(rootProps.get('--pt-qp-max-w'), '971px');
+  assert.equal(popupWidth(), '971px');
   quickEnabled = false;
   for (const fn of pass.cleanups) fn();
   pass = renderAndRunEffects();
-  assert.equal(rootProps.has('--pt-qp-max-w'), false);
-
-  // Disposing panels while open also clears --pt-qp-max-w
-  quickEnabled = true;
-  for (const fn of pass.cleanups) fn();
-  pass = renderAndRunEffects();
-  assert.equal(rootProps.get('--pt-qp-max-w'), '971px');
+  assert.equal(pass.tree, null);
+  assert.equal(winListeners.get('resize')?.size || 0, 0);
   panels.dispose();
-  assert.equal(rootProps.has('--pt-qp-max-w'), false);
 });
 
 test('Issues #115/#116: muted & icon-only composer indicators (main + subagent), inline composer quota + 268px MD3 wavy popover, independent composerQuotaWindow, and monochrome halo', async () => {
@@ -9006,5 +9089,680 @@ test('native aux-pane tab integration mounts tab pill in native tab bar, switche
   env.closeExternalSubagent();
   assert.equal(toggleClicks, 3, 'Closing sole tab cleanly toggles empty native aux pane closed');
   assert.equal(env.activeAuxSubagent(), '');
+  p.context.__agyPowertools.dispose();
+});
+
+test('Issue #169: installThemeTooltips hides via visibility, dedupes stale popups, cancels unhovered timers, uses on-demand pointermove, and dismisses on cancel/leave/hidden', () => {
+  const docListeners = new Map();
+  const rootListeners = new Map();
+  const created = [];
+  const timers = [];
+  let nextTid = 1;
+  const makeEl = tag => {
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id: '',
+      dataset: {},
+      style: {},
+      className: '',
+      textContent: '',
+      isConnected: true,
+      attrs: new Map(),
+      children: [],
+      append(...items) { this.children.push(...items); },
+      remove() {
+        this.isConnected = false;
+        const idx = body.children.indexOf(this);
+        if (idx >= 0) body.children.splice(idx, 1);
+      },
+      setAttribute(k, v) { this.attrs.set(k, String(v)); },
+      getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+      removeAttribute(k) { this.attrs.delete(k); },
+      hasAttribute(k) { return this.attrs.has(k); },
+      getBoundingClientRect: () => ({ width: 200, height: 28, left: 0, top: 0, right: 200, bottom: 28 })
+    };
+    created.push(el);
+    return el;
+  };
+  const head = { children: [], append(...items) { this.children.push(...items); } };
+  const body = { children: [], append(...items) { this.children.push(...items); } };
+  const addTo = (map, type, fn, opts) => {
+    if (!map.has(type)) map.set(type, []);
+    map.get(type).push(fn);
+    opts?.signal?.addEventListener?.('abort', () => {
+      const list = map.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }, { once: true });
+  };
+  const removeFrom = (map, type, fn) => {
+    const list = map.get(type) || [];
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  };
+  const docEl = {
+    toggleAttribute() {},
+    removeAttribute() {},
+    style: { setProperty() {}, removeProperty() {} },
+    clientWidth: 1000,
+    clientHeight: 700,
+    addEventListener: (type, fn, opts) => addTo(rootListeners, type, fn, opts),
+    removeEventListener: (type, fn) => removeFrom(rootListeners, type, fn)
+  };
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    head,
+    body,
+    documentElement: docEl,
+    createElement: tag => makeEl(tag),
+    addEventListener: (type, fn, opts) => addTo(docListeners, type, fn, opts),
+    removeEventListener: (type, fn) => removeFrom(docListeners, type, fn),
+    querySelectorAll: sel => (sel === '#agy-pt-tip-pop' ? body.children.filter(c => c.id === 'agy-pt-tip-pop') : []),
+    querySelector: () => null
+  };
+  // Seed a stale duplicate #agy-pt-tip-pop left in body before boot
+  const stalePop = makeEl('div');
+  stalePop.id = 'agy-pt-tip-pop';
+  stalePop.dataset.open = 'true';
+  body.children.push(stalePop);
+
+  const fireDoc = (type, evt) => { for (const fn of [...(docListeners.get(type) || [])]) fn(evt); };
+  const fireRoot = (type, evt) => { for (const fn of [...(rootListeners.get(type) || [])]) fn(evt); };
+
+  const ctx = vm.createContext({
+    document: doc,
+    location: { pathname: '/' },
+    innerWidth: 1000,
+    innerHeight: 700,
+    AbortController,
+    React: { createElement() { return {}; } },
+    ReactDOM: { createRoot() { throw new Error('No DOM roots expected'); } },
+    HC() {},
+    __agyNativeAdapter: { wrap() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setInterval: () => 1,
+    clearInterval() {},
+    setTimeout: (fn, ms) => { const entry = { id: nextTid++, fn, ms, cleared: false }; timers.push(entry); return entry.id; },
+    clearTimeout: id => { const found = timers.find(t => t.id === id); if (found) found.cleared = true; }
+  });
+  vm.runInContext(source, ctx);
+
+  // 1. CSS rules enforce visibility:hidden by default and visibility:visible when data-open=true
+  const styleEl = head.children[0];
+  assert.match(styleEl.textContent, /\.pt-tip-pop\{[^}]*visibility:hidden;[^}]*opacity:0;/);
+  assert.match(styleEl.textContent, /\.pt-tip-pop\[data-open=true\]\{visibility:visible;opacity:1;/);
+  // Zero idle pointermove listener before any tooltip is active
+  assert.equal((docListeners.get('pointermove') || []).length, 0);
+
+  const makeTipHost = (tip, rect, { hovered = true, focusVisible = false } = {}) => {
+    const attrs = new Map([['data-pt-tip', tip]]);
+    let isHovered = hovered;
+    let isFocusVis = focusVisible;
+    const host = {
+      isConnected: true,
+      setHovered(v) { isHovered = v; },
+      setFocusVisible(v) { isFocusVis = v; },
+      matches: sel => (sel === ':hover' ? isHovered : sel === ':focus-visible' ? isFocusVis : false),
+      contains: node => node === host,
+      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: k => attrs.delete(k),
+      hasAttribute: k => attrs.has(k),
+      closest: sel => (sel === '[data-pt-tip]' ? host : null),
+      getBoundingClientRect: () => rect
+    };
+    return host;
+  };
+
+  const footerBtn = makeTipHost('Copy response', { left: 100, right: 140, top: 300, bottom: 328, width: 40, height: 28 }, { hovered: true });
+  const unrelatedEl = { closest: () => null };
+
+  // 2. Stale 180ms timer does NOT pop open zombie tooltip if mouse left (:hover === false)
+  fireDoc('pointerover', { target: footerBtn });
+  assert.equal((docListeners.get('pointermove') || []).length, 1, 'On-demand pointermove attached while activeTarget is set');
+  footerBtn.setHovered(false);
+  const timer1 = timers.filter(t => !t.cleared && t.ms === 180).at(-1);
+  assert.ok(timer1);
+  timer1.fn();
+  assert.equal(body.children.filter(c => c.id === 'agy-pt-tip-pop' && c !== stalePop).length, 0, 'Zombie tooltip must not open');
+  assert.equal((docListeners.get('pointermove') || []).length, 0, 'pointermove detached after stale timer hides');
+
+  // 3. Valid hover opens tooltip, removes stale duplicate #agy-pt-tip-pop, and keeps tooltip open while pointer is inside rect (+2px tol)
+  footerBtn.setHovered(true);
+  fireDoc('pointerover', { target: footerBtn });
+  const timer2 = timers.filter(t => !t.cleared && t.ms === 180).at(-1);
+  assert.ok(timer2);
+  timer2.fn();
+  assert.equal(stalePop.isConnected, false, 'Stale duplicate #agy-pt-tip-pop must be removed');
+  const pops = body.children.filter(c => c.id === 'agy-pt-tip-pop');
+  assert.equal(pops.length, 1);
+  const pop = pops[0];
+  assert.equal(pop.dataset.open, 'true');
+  assert.equal((docListeners.get('pointermove') || []).length, 1);
+
+  // Pointermove inside target (+2px tolerance) keeps tooltip open
+  fireDoc('pointermove', { target: unrelatedEl, clientX: 142, clientY: 330 });
+  assert.equal(pop.dataset.open, 'true');
+  // Pointermove outside target (>2px outside) immediately hides and detaches pointermove (zero idle cost)
+  fireDoc('pointermove', { target: unrelatedEl, clientX: 150, clientY: 360 });
+  assert.equal(pop.dataset.open, 'false');
+  assert.equal((docListeners.get('pointermove') || []).length, 0);
+
+  // 4. Disconnected activeTarget hides immediately on pointermove
+  fireDoc('pointerover', { target: footerBtn }); // warm transition opens immediately
+  assert.equal(pop.dataset.open, 'true');
+  footerBtn.isConnected = false;
+  fireDoc('pointermove', { target: footerBtn, clientX: 110, clientY: 310 });
+  assert.equal(pop.dataset.open, 'false');
+  assert.equal((docListeners.get('pointermove') || []).length, 0);
+  footerBtn.isConnected = true;
+
+  // 5. pointercancel, documentElement pointerleave/mouseleave, and document visibilitychange (hidden) all dismiss cleanly
+  footerBtn.setFocusVisible(true);
+  fireDoc('focusin', { target: footerBtn });
+  assert.equal(pop.dataset.open, 'true');
+  fireDoc('pointercancel', {});
+  assert.equal(pop.dataset.open, 'false');
+
+  fireDoc('focusin', { target: footerBtn });
+  assert.equal(pop.dataset.open, 'true');
+  fireRoot('pointerleave', {});
+  assert.equal(pop.dataset.open, 'false');
+
+  fireDoc('focusin', { target: footerBtn });
+  assert.equal(pop.dataset.open, 'true');
+  fireRoot('mouseleave', {});
+  assert.equal(pop.dataset.open, 'false');
+
+  fireDoc('focusin', { target: footerBtn });
+  assert.equal(pop.dataset.open, 'true');
+  doc.hidden = false;
+  fireDoc('visibilitychange', {});
+  assert.equal(pop.dataset.open, 'true', 'visibilitychange with hidden=false keeps tooltip open');
+  doc.hidden = true;
+  fireDoc('visibilitychange', {});
+  assert.equal(pop.dataset.open, 'false', 'visibilitychange with hidden=true hides tooltip');
+  assert.equal((docListeners.get('pointermove') || []).length, 0);
+
+  ctx.__agyPowertools.dispose();
+});
+
+test('Issue #174 & PR #162: opt-in ComposerWorkingBeam animates under prefers-reduced-motion:reduce and pauses/resumes on blur & document.hidden', async () => {
+  const p = page(true);
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const addTo = (map, type, fn) => { if (!map.has(type)) map.set(type, new Set()); map.get(type).add(fn); };
+  const removeFrom = (map, type, fn) => { map.get(type)?.delete(fn); };
+  p.document.hidden = false;
+  let focused = true;
+  p.document.hasFocus = () => focused;
+  const origDocAdd = p.document.addEventListener;
+  p.document.addEventListener = (type, fn, opts) => { addTo(docListeners, type, fn); origDocAdd?.(type, fn, opts); };
+  p.document.removeEventListener = (type, fn) => removeFrom(docListeners, type, fn);
+  p.context.window = {
+    addEventListener: (type, fn) => addTo(winListeners, type, fn),
+    removeEventListener: (type, fn) => removeFrom(winListeners, type, fn)
+  };
+  // Simulate OS prefers-reduced-motion: reduce (e.g. Windows visual effects disabled)
+  p.context.matchMedia = q => ({
+    matches: /prefers-reduced-motion:\s*reduce/i.test(q),
+    addEventListener() {},
+    removeEventListener() {}
+  });
+
+  const rafQueue = new Map();
+  let nextRaf = 1;
+  let cancelledRafs = 0;
+  p.context.requestAnimationFrame = cb => {
+    const id = nextRaf++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  p.context.cancelAnimationFrame = id => {
+    if (rafQueue.delete(id)) cancelledRafs++;
+  };
+
+  const phases = [];
+  const uniformLocs = new Map();
+  const mockGl = {
+    VERTEX_SHADER: 1,
+    FRAGMENT_SHADER: 2,
+    COMPILE_STATUS: 3,
+    LINK_STATUS: 4,
+    ARRAY_BUFFER: 5,
+    STATIC_DRAW: 6,
+    FLOAT: 7,
+    COLOR_BUFFER_BIT: 8,
+    TRIANGLE_STRIP: 9,
+    createShader: () => ({}),
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter: () => true,
+    deleteShader() {},
+    createProgram: () => ({}),
+    attachShader() {},
+    linkProgram() {},
+    getProgramParameter: () => true,
+    deleteProgram() {},
+    createBuffer: () => ({}),
+    bindBuffer() {},
+    bufferData() {},
+    deleteBuffer() {},
+    getAttribLocation: () => 0,
+    enableVertexAttribArray() {},
+    vertexAttribPointer() {},
+    useProgram() {},
+    getUniformLocation: (_prog, name) => { uniformLocs.set(name, name); return name; },
+    viewport() {},
+    uniform2f() {},
+    uniform1f: (loc, val) => { if (loc === 'u_phase') phases.push(val); },
+    uniform4fv() {},
+    uniform1i() {},
+    clearColor() {},
+    clear() {},
+    drawArrays() {}
+  };
+  const mockCanvas = { width: 0, height: 0, getContext: () => mockGl };
+
+  const renderedTrees = [];
+  const card = {
+    children: [],
+    isConnected: true,
+    firstChild: null,
+    getBoundingClientRect() { return { width: 640, height: 104 }; },
+    insertBefore(node) { node.isConnected = true; this.children.push(node); }
+  };
+  const model = {
+    isConnected: true,
+    textContent: 'Gemini 4 Neon',
+    parentElement: { children: [], insertBefore() {} },
+    nextSibling: null,
+    closest: sel => sel === '.surface-composer-card' ? card : null
+  };
+  p.context.getComputedStyle = () => ({ borderRadius: '20px', display: 'flex', color: 'rgb(66, 133, 244)' });
+  p.context.React.createElement = (type, props, ...children) => ({ type, props: props || {}, children });
+  p.context.React.Fragment = 'fragment';
+  p.context.React.useId = () => ':r-beam:';
+  p.context.__agyNativeAdapter.wrap = el => el;
+  p.context.ReactDOM = {
+    createRoot(mount) {
+      return {
+        render(tree) { if (mount.dataset?.agyPowertoolsRoot === 'quota-halo') renderedTrees.push(tree); },
+        unmount() {}
+      };
+    }
+  };
+  p.document.querySelectorAll = sel => sel === '[data-testid="model-selector-trigger"]' ? [model] : [];
+  p.context.__agyNativeAdapter.composerCascadeId = () => 'conv-beam-174';
+  p.context.__agyNativeAdapter.executionState = cid => ({ conversationId: cid, status: 2, notFullyIdle: true });
+  p.context.__agyInitialSettings = { enabled: true, composerWorkingBeam: true, composerWorkingBeamPalette: 'gemini' };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    queueMicrotask(() => p.context.__agyPowertoolsReceive(req.id, req.method === 'settings.get' ? p.context.__agyInitialSettings : {}));
+  };
+  vm.runInContext(source, p.context);
+  await new Promise(r => setTimeout(r, 20));
+
+  // CSS assertions: opt-in beam fallback arc is NOT frozen under prefers-reduced-motion:reduce, while general UI keeps it
+  const styleText = p.nodes[0]?.textContent || '';
+  assert.doesNotMatch(styleText, /@media\(prefers-reduced-motion:reduce\)\{[^}]*\.agy-beam-fallback-arc/);
+  assert.match(styleText, /\.agy-beam-fallback-svg:not\(\[data-active=true\]\) \.agy-beam-fallback-arc\{animation-play-state:paused\}/);
+  assert.match(styleText, /@media\(prefers-reduced-motion:reduce\)\{\.agy-overview-pin-btn/);
+  assert.match(styleText, /@media\(prefers-reduced-motion:reduce\)\{\.pt-tip-pop\{transition:none\}\}/);
+
+  // Locate ComposerWorkingBeam element inside rendered ComposerQuotaHalo tree
+  const haloTree = renderedTrees.at(-1);
+  const refs = [];
+  let refIdx = 0;
+  const states = [];
+  let stateIdx = 0;
+  const cleanups = [];
+  p.context.React.useRef = init => {
+    const i = refIdx++;
+    if (!(i in refs)) refs[i] = { current: init };
+    return refs[i];
+  };
+  p.context.React.useState = init => {
+    const i = stateIdx++;
+    if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+    return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }];
+  };
+  const pendingEffects = [];
+  p.context.React.useEffect = fn => { pendingEffects.push(fn); };
+
+  // Render ComposerQuotaHalo -> extract ComposerWorkingBeam child
+  const haloOut = haloTree.type(haloTree.props);
+  pendingEffects.splice(0).forEach(fn => fn());
+  refIdx = 0; stateIdx = 0;
+  const haloOut2 = haloTree.type(haloTree.props);
+  const beamEl = (Array.isArray(haloOut2.children) ? haloOut2.children : [haloOut2.children]).find(c => c && typeof c.type === 'function');
+  assert.ok(beamEl, 'ComposerWorkingBeam must be rendered when active');
+
+  // Render ComposerWorkingBeam and attach mock WebGL canvas to canvasRef
+  refs.length = 0; states.length = 0; refIdx = 0; stateIdx = 0; pendingEffects.length = 0;
+  const canvasNode = beamEl.type(beamEl.props);
+  assert.equal(canvasNode.type, 'canvas');
+  canvasNode.props.ref.current = mockCanvas;
+  for (const fn of pendingEffects.splice(0)) {
+    const cleanup = fn();
+    if (typeof cleanup === 'function') cleanups.push(cleanup);
+  }
+
+  // 1. Even under prefers-reduced-motion:reduce, WebGL RAF schedules and advances phase smoothly
+  assert.equal(rafQueue.size, 1);
+  const runNextFrame = ts => {
+    const first = rafQueue.entries().next().value;
+    assert.ok(first, 'Expected scheduled RAF frame');
+    rafQueue.delete(first[0]);
+    first[1](ts);
+  };
+  runNextFrame(100);
+  runNextFrame(132);
+  runNextFrame(164);
+  assert.equal(phases.length, 3);
+  assert.ok(phases[1] > phases[0] && phases[2] > phases[1], 'Beam phase must advance under prefers-reduced-motion: reduce');
+  assert.equal(rafQueue.size, 1, 'Beam must continue scheduling frames');
+
+  // 2. Window blur pauses RAF immediately (zero GPU/CPU while unfocused)
+  focused = false;
+  for (const fn of [...(winListeners.get('blur') || [])]) fn();
+  assert.equal(rafQueue.size, 0, 'blur must cancel scheduled RAF');
+  assert.ok(cancelledRafs >= 1);
+
+  // 3. Window focus resumes RAF and phase keeps advancing
+  focused = true;
+  for (const fn of [...(winListeners.get('focus') || [])]) fn();
+  assert.equal(rafQueue.size, 1, 'focus must resume RAF');
+  const phaseBeforeResume = phases.at(-1);
+  runNextFrame(500);
+  assert.ok(phases.at(-1) > phaseBeforeResume);
+
+  // 4. document.hidden=true pauses RAF; hidden=false resumes RAF
+  p.document.hidden = true;
+  for (const fn of [...(docListeners.get('visibilitychange') || [])]) fn();
+  assert.equal(rafQueue.size, 0, 'document.hidden must cancel RAF');
+
+  p.document.hidden = false;
+  for (const fn of [...(docListeners.get('visibilitychange') || [])]) fn();
+  assert.equal(rafQueue.size, 1, 'document visible must resume RAF');
+
+  // 5. Cleanup detaches listeners and cancels RAF
+  for (const fn of cleanups) fn();
+  assert.equal(rafQueue.size, 0);
+  p.context.__agyPowertools.dispose();
+});
+
+test('PR #166: native-ui syncs defaults, wires installAutoAllow with localizer.originalText, logs autoAllow.log RPC, and exposes autoAllowLog', async () => {
+  const p = page(true);
+  p.context.location.pathname = '/c/conv-auto-1';
+  const rpcCalls = [];
+  let capturedEnv = null;
+  let capturedInstallOpts = null;
+  let syncCount = 0;
+  let disposedCtrl = false;
+  p.context.__agyLocalization = {
+    apply() {},
+    dispose() {},
+    originalText: el => el?.orig || ''
+  };
+  p.context.installAutoAllow = (doc, opts) => {
+    capturedInstallOpts = { doc, ...opts };
+    return {
+      sync() { syncCount++; },
+      dispose() { disposedCtrl = true; }
+    };
+  };
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyPanels = env => {
+    capturedEnv = env;
+    return { Page: () => null, Sidebar: () => null, dispose() {} };
+  };
+  let currentSettings = { enabled: true, autoAllow: false, autoAllowScope: 'once', autoAllowTurboOnly: true };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    rpcCalls.push(req);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, currentSettings);
+      else if (req.method === 'settings.set') {
+        currentSettings = { ...currentSettings, ...req.settings };
+        p.context.__agyPowertoolsReceive(req.id, currentSettings);
+      } else p.context.__agyPowertoolsReceive(req.id, { ok: true });
+    });
+  };
+  p.context.__agyInitialSettings = { ...currentSettings };
+  vm.runInContext(source, p.context);
+  await new Promise(r => setTimeout(r, 25));
+
+  // Verify Wave 4B defaults sync
+  assert.equal(capturedEnv.defaults.autoAllow, false);
+  assert.equal(capturedEnv.defaults.autoAllowScope, 'once');
+  assert.equal(capturedEnv.defaults.autoAllowTurboOnly, true);
+  assert.equal(capturedEnv.defaults.sidebarRunningGroupKeepUnread, false);
+  assert.equal(capturedEnv.defaults.betaSidebarTitleTranslate, false);
+
+  assert.ok(capturedInstallOpts);
+  assert.equal(capturedInstallOpts.doc, p.document);
+  assert.equal(capturedInstallOpts.getOriginalText({ orig: 'Yes, allow this time' }), 'Yes, allow this time');
+  assert.ok(syncCount >= 1, 'applyOptions must call autoAllowController.sync()');
+
+  // Emitting an event records into __agyPowertools.autoAllowLog and dispatches autoAllow.log RPC
+  capturedInstallOpts.onEvent({ event: 'approved', mode: 'options', scope: 'once', optionKind: 'once', promptSummary: 'Run unit tests' });
+  await new Promise(r => setTimeout(r, 15));
+  const log = p.context.__agyPowertools.autoAllowLog;
+  assert.equal(log.length, 1);
+  assert.equal(log[0].conversationId, 'conv-auto-1');
+  assert.equal(log[0].event, 'approved');
+  // Returned array is a defensive copy
+  log.push({ fake: true });
+  assert.equal(p.context.__agyPowertools.autoAllowLog.length, 1);
+  const logRpc = rpcCalls.find(c => c.method === 'autoAllow.log');
+  assert.ok(logRpc);
+  assert.equal(logRpc.entry.conversationId, 'conv-auto-1');
+  assert.equal(logRpc.entry.promptSummary, 'Run unit tests');
+
+  // Changing settings calls sync() again
+  const prevSync = syncCount;
+  await capturedEnv.change({ autoAllow: true, autoAllowScope: 'session' });
+  assert.ok(syncCount > prevSync);
+  assert.equal(capturedInstallOpts.getOptions().autoAllow, true);
+  assert.equal(capturedInstallOpts.getOptions().autoAllowScope, 'session');
+
+  // Dispose cleans up controller and aborts signal
+  assert.equal(capturedInstallOpts.signal.aborted, false);
+  p.context.__agyPowertools.dispose();
+  assert.equal(disposedCtrl, true);
+  assert.equal(capturedInstallOpts.signal.aborted, true);
+});
+
+test('Issue #168: native-ui exposes windowsDirectLauncher env bridge mirroring macDirectLauncher on Windows and no-oping on macOS', async () => {
+  // 1. Non-Windows host skips launcher.windowsDirectStatus RPC
+  const macPage = page(true);
+  const macCalls = [];
+  let macEnv = null;
+  macPage.context.__agyPlatform = 'darwin';
+  macPage.context.__agyNativeAdapter.installPage = () => true;
+  macPage.context.__agyPanels = env => { macEnv = env; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+  macPage.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    macCalls.push(req.method);
+    queueMicrotask(() => macPage.context.__agyPowertoolsReceive?.(req.id, { enabled: true }));
+  };
+  vm.runInContext(source, macPage.context);
+  assert.equal(await macEnv.refreshWindowsDirectLauncher(), null);
+  assert.equal(macCalls.includes('launcher.windowsDirectStatus'), false);
+  macPage.context.__agyPowertools.dispose();
+
+  // 2. Windows host wires all 4 launcher.windowsDirect* RPCs, dedupes concurrent refresh, and emits revisions
+  const winPage = page(true);
+  const winCalls = [];
+  let winEnv = null;
+  winPage.context.__agyPlatform = 'win32';
+  winPage.context.__agyNativeAdapter.installPage = () => true;
+  winPage.context.__agyPanels = env => { winEnv = env; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+  winPage.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    winCalls.push(req.method);
+    queueMicrotask(() => {
+      if (req.method === 'launcher.windowsDirectStatus') {
+        winPage.context.__agyPowertoolsReceive?.(req.id, { supported: true, installed: false, shortcutPath: 'C:\\Desktop\\Antigravity.lnk' });
+      } else if (req.method === 'launcher.windowsDirectCreate') {
+        winPage.context.__agyPowertoolsReceive?.(req.id, { ok: true, installed: true, shortcutPath: 'C:\\Desktop\\Antigravity.lnk' });
+      } else if (req.method === 'launcher.windowsDirectRemove') {
+        winPage.context.__agyPowertoolsReceive?.(req.id, { ok: true, installed: false });
+      } else if (req.method === 'launcher.windowsDirectReveal') {
+        winPage.context.__agyPowertoolsReceive?.(req.id, { ok: true });
+      } else {
+        winPage.context.__agyPowertoolsReceive?.(req.id, { enabled: true });
+      }
+    });
+  };
+  vm.runInContext(source, winPage.context);
+  assert.equal(winEnv.windowsDirectLauncher(), null);
+
+  let notifyCount = 0;
+  const unsub = winEnv.subscribe(() => { notifyCount++; });
+  const [s1, s2] = await Promise.all([winEnv.refreshWindowsDirectLauncher(), winEnv.refreshWindowsDirectLauncher()]);
+  assert.deepEqual(s1, s2);
+  assert.equal(winCalls.filter(m => m === 'launcher.windowsDirectStatus').length, 1, 'Concurrent refresh calls must dedupe');
+  assert.equal(winEnv.windowsDirectLauncher()?.installed, false);
+  assert.ok(notifyCount >= 1);
+
+  const createdRes = await winEnv.createWindowsDirectLauncher();
+  assert.equal(createdRes.ok, true);
+  assert.equal(winEnv.windowsDirectLauncher()?.installed, true);
+  assert.equal(winEnv.windowsDirectLauncher()?.supported, true);
+
+  const revealedRes = await winEnv.revealWindowsDirectLauncher();
+  assert.equal(revealedRes.ok, true);
+  assert.equal(winCalls.includes('launcher.windowsDirectReveal'), true);
+
+  const removedRes = await winEnv.removeWindowsDirectLauncher();
+  assert.equal(removedRes.ok, true);
+  assert.equal(winEnv.windowsDirectLauncher()?.installed, false);
+
+  unsub();
+  winPage.context.__agyPowertools.dispose();
+  assert.equal(winEnv.windowsDirectLauncher(), null);
+});
+
+test('PR #172: sidebarMonitor receives focus/unfocusedFinishedIds/preview helpers and syncs unified unreadCount with taskbar badge', async () => {
+  const p = page(true);
+  p.context.location.pathname = '/c/conv-unread-1';
+  let focused = true;
+  p.document.title = 'Antigravity';
+  p.document.hasFocus = () => focused;
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const addTo = (map, type, fn) => { if (!map.has(type)) map.set(type, []); map.get(type).push(fn); };
+  const origDocAdd = p.document.addEventListener;
+  p.document.addEventListener = (type, fn, opts) => { addTo(docListeners, type, fn); origDocAdd?.(type, fn, opts); };
+  p.context.window = { addEventListener: (type, fn) => addTo(winListeners, type, fn) };
+
+  let monitorEnv = null;
+  let monitorSyncCalls = 0;
+  p.context.__agySidebarMonitor = env => {
+    monitorEnv = env;
+    return {
+      RunningGroup: () => null,
+      sync() { monitorSyncCalls++; },
+      dispose() {}
+    };
+  };
+
+  let execStatus = 2;
+  const unreadCalls = [];
+  const storeUnreadIds = new Set(['conv-other-unread']);
+  p.context.__agyNativeAdapter.executionState = cid => ({ conversationId: cid, status: execStatus, notFullyIdle: execStatus === 2 });
+  p.context.__agyNativeAdapter.unreadCount = (activeId, isFocused, extraIds) => {
+    const merged = new Set(storeUnreadIds);
+    if (extraIds) for (const id of extraIds) if (!(id === activeId && isFocused)) merged.add(id);
+    unreadCalls.push({ activeId, isFocused, extraIds: extraIds ? [...extraIds] : [] });
+    return merged.size;
+  };
+  const rpcCalls = [];
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    rpcCalls.push(req);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') {
+        p.context.__agyPowertoolsReceive(req.id, { enabled: true, taskbarBadge: true, sidebarRunningGroup: true, sidebarRunningGroupKeepUnread: true });
+      } else if (req.method === 'state') {
+        p.context.__agyPowertoolsReceive(req.id, {
+          conversationId: req.conversationId,
+          stateRev: 7,
+          progress: { status: 'running', phaseDetail: 'Running tests' },
+          turns: [{ turnNumber: 2, prompt: 'Fix tooltip', assistantPreview: 'Patched pointermove guard', completedAtMs: 1730000500000 }]
+        });
+      } else {
+        p.context.__agyPowertoolsReceive(req.id, { ok: true });
+      }
+    });
+  };
+  p.context.__agyInitialSettings = { enabled: true, taskbarBadge: true, sidebarRunningGroup: true, sidebarRunningGroupKeepUnread: true };
+  let panelsEnv = null;
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyPanels = env => { panelsEnv = env; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+
+  vm.runInContext(source, p.context);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(monitorEnv);
+  assert.equal(monitorEnv.isWindowFocused(), true);
+  assert.deepEqual([...monitorEnv.unfocusedFinishedIds()], []);
+  assert.equal(p.document.title, '(1) Antigravity');
+
+  // 1. Blur window -> active conversation finishes -> added to unfocusedFinishedIds, unified unreadCount sees both IDs -> "(2) Antigravity"
+  focused = false;
+  const syncBeforeBlur = monitorSyncCalls;
+  for (const fn of winListeners.get('blur') || []) fn();
+  assert.ok(monitorSyncCalls > syncBeforeBlur);
+  assert.equal(monitorEnv.isWindowFocused(), false);
+
+  execStatus = 1;
+  await panelsEnv.refreshState();
+  assert.deepEqual([...monitorEnv.unfocusedFinishedIds()], ['conv-unread-1']);
+  assert.equal(p.document.title, '(2) Antigravity', 'Unified unreadCount must sum store unread + unfocusedFinishedIds');
+  assert.deepEqual(unreadCalls.at(-1), { activeId: 'conv-unread-1', isFocused: false, extraIds: ['conv-unread-1'] });
+
+  // 2. Clicking conversation in sidebarMonitor calls onConversationOpen -> clears unfocusedFinishedIds & updates taskbar badge immediately
+  const syncBeforeOpen = monitorSyncCalls;
+  monitorEnv.onConversationOpen('conv-unread-1');
+  assert.deepEqual([...monitorEnv.unfocusedFinishedIds()], []);
+  assert.equal(p.document.title, '(1) Antigravity');
+  assert.ok(monitorSyncCalls > syncBeforeOpen);
+
+  // 3. visibilitychange triggers sidebarMonitor.sync()
+  const syncBeforeVis = monitorSyncCalls;
+  for (const fn of docListeners.get('visibilitychange') || []) fn();
+  assert.ok(monitorSyncCalls > syncBeforeVis);
+
+  // 4. focus event clears unfocusedFinishedIds for active conversation and syncs monitor
+  focused = false;
+  execStatus = 2;
+  await panelsEnv.refreshState();
+  execStatus = 1;
+  await panelsEnv.refreshState();
+  assert.deepEqual([...monitorEnv.unfocusedFinishedIds()], ['conv-unread-1']);
+  focused = true;
+  const syncBeforeFocus = monitorSyncCalls;
+  for (const fn of winListeners.get('focus') || []) fn();
+  assert.deepEqual([...monitorEnv.unfocusedFinishedIds()], []);
+  assert.ok(monitorSyncCalls > syncBeforeFocus);
+  assert.equal(p.document.title, '(1) Antigravity');
+
+  // 5. loadConversationPreview dedupes in-flight state fetch and populates getCachedConversationPreview
+  const [p1, p2] = await Promise.all([
+    monitorEnv.loadConversationPreview('conv-preview-9'),
+    monitorEnv.loadConversationPreview('conv-preview-9')
+  ]);
+  assert.deepEqual(p1, p2);
+  assert.equal(rpcCalls.filter(c => c.method === 'state' && c.conversationId === 'conv-preview-9').length, 1);
+  assert.equal(p1.prompt, 'Fix tooltip');
+  assert.equal(p1.assistantPreview, 'Patched pointermove guard');
+  assert.equal(p1.progressText, 'Running tests');
+  assert.equal(p1.turnCount, 1);
+  assert.equal(p1.turnNumber, 2);
+  assert.equal(monitorEnv.getCachedConversationPreview('conv-preview-9')?.prompt, 'Fix tooltip');
+
   p.context.__agyPowertools.dispose();
 });

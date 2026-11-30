@@ -21,14 +21,14 @@ Use this skill to delegate local-codebase subtasks or second-opinion reviews dir
 Call these 3 tools directly with `call_mcp_tool`:
 
 1. `external_list_workers`
-   - Checks whether external subagents are enabled (`enabled: true/false`), inspects the user's configured default target and permission ceiling, reports local OpenAI Codex availability plus its dynamic `codex.models` catalog (with exact case-sensitive slugs and per-model `supportedReasoningEfforts`), lists Direct-API providers, and returns live `activeWorkers` and `recentWorkers` (with context window occupancy and output speed telemetry).
+   - Checks whether external subagents are enabled (`enabled: true/false`), inspects the user's configured default target and permission ceiling, reports local OpenAI Codex availability plus its dynamic `codex.models` catalog (with exact case-sensitive slugs and per-model `supportedReasoningEfforts`), lists Direct-API providers, and returns live `activeWorkers` (marked with `stillRunning: true`) and `recentWorkers` (with context window occupancy and output speed telemetry).
    - Optional argument: `forceCodexCatalog` (boolean, bypasses the 60s Codex catalog cache).
 2. `external_ask`
    - Fast single-turn question, architecture check, or second-opinion request across Direct-API or Native Codex targets.
    - Arguments: `prompt` (required), plus optional `target`, `systemPrompt`, `reasoningEffort` (for Codex targets), `timeoutMs`.
 3. `external_worker_run`
-   - Full autonomous workspace subagent with live session persistence, diff tracking, and context window / tok/s telemetry.
-   - Arguments: `prompt` (required), plus optional `target`, `sessionId` (to continue an existing Direct-API or Codex session with full history), `role`, `cwd`, `permission`, `reasoningEffort` (for Codex targets), `maxSteps`, `timeoutMs`.
+   - Full autonomous workspace subagent with background execution, live session persistence, diff tracking, and context window / tok/s telemetry.
+   - Arguments: `prompt` (required unless `waitOnly: true` with `sessionId`), plus optional `target`, `sessionId` (to wait on a running worker or continue a finished Direct-API/Codex session with full history), `role`, `cwd`, `permission`, `reasoningEffort` (for Codex targets), `maxSteps`, `timeoutMs` (total background execution ceiling, default `1800000` = 30 min, max `3600000` = 60 min, plus a 5-min inactivity watchdog), `waitMs` (per-call wait slice, default `120000` = 2 min, clamped `50..150000`), and `waitOnly` (boolean, default `false`).
 
 ## 3. Target Formats and Exact Model Slugs
 
@@ -38,13 +38,23 @@ Call these 3 tools directly with `call_mcp_tool`:
   - `codex::<exact_slug>` targets a specific Codex model. Always preserve the **exact case-sensitive slug** returned by `external_list_workers` (for example `codex::cpa/gpt-6.2-astra` or `codex::cpa/GPT-6.2-Astra`); never lowercase or rewrite model IDs.
   - Pass `reasoningEffort` only with an effort value listed in that model's `supportedReasoningEfforts` (for example `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`). Omit it to use the user's configured `externalCodexEffort` or the model default.
 
-## 4. Parallel Tasks and Multi-Turn Follow-Ups
+## 4. Long-Running Tasks and Non-Aborting Background Wait
+
+Antigravity enforces a hard 3-minute (`180s`) deadline per MCP tool call. To prevent long-running tasks (such as deep `GPT-6.2-Astra (high)` coding or refactoring runs) from being killed mid-work:
+
+- **Decoupled background execution**: `external_worker_run` runs the worker in the background with a generous total execution ceiling (`timeoutMs`, default `1800000` = 30 min, up to `3600000` = 60 min, paired with a 5-min inactivity watchdog) while each MCP call waits up to `waitMs` (default `120000` = 2 min, max `150000`).
+- **Fast tasks (< `waitMs`)**: complete and return `{ ok: true, status: "completed", text, touchedFiles, ... }` in a single tool call with zero extra round trips.
+- **Long tasks (> `waitMs`)**: cleanly yield `{ ok: true, status: "running", stillRunning: true, sessionId, phase, step, durationMs, contextWindow, usage, touchedFiles, resumeCommand, message }` without aborting the running worker.
+- **Continue waiting with `waitOnly: true`**: whenever a call returns `stillRunning: true`, call `external_worker_run({ sessionId, waitOnly: true })` (omitting `prompt`) to re-attach and wait for the next slice until `status: "completed"` (repeat as needed for multi-minute runs).
+- **Never re-send the prompt or treat `stillRunning: true` as a failure**: re-sending the prompt is unnecessary because the worker is still making progress in the background. You can also inspect live running workers anytime via `external_list_workers`, or explicitly stop a worker from the Powertools UI Stop button.
+
+## 5. Parallel Tasks and Multi-Turn Follow-Ups
 
 - **Fresh task**: call `external_worker_run({ prompt, cwd, role, permission })` (omit `target` to use the user's configured default target).
-- **Parallel tasks**: issue multiple `call_mcp_tool` calls to `external_worker_run` or `external_ask` in the same turn to run independent workers concurrently.
-- **Follow-up on an existing session**: pass the returned `sessionId` back into `external_worker_run({ sessionId, prompt })` to continue that session automatically (Direct-API replays persisted messages; Native Codex runs `codex exec resume` on the stored thread ID).
+- **Parallel tasks**: issue multiple `call_mcp_tool` calls to `external_worker_run` or `external_ask` in the same turn to run independent workers concurrently. If any parallel worker yields `stillRunning: true`, call `external_worker_run({ sessionId, waitOnly: true })` in parallel for each remaining active `sessionId`.
+- **Follow-up on a finished session**: once a session has finished, pass its `sessionId` and a new `prompt` into `external_worker_run({ sessionId, prompt })` to continue that session automatically (Direct-API replays persisted messages; Native Codex runs `codex exec resume` on the stored thread ID).
 
-## 5. Permission Ceiling and Disabled State
+## 6. Permission Ceiling and Disabled State
 
 - External subagents run only when enabled in Powertools Settings (`externalSubagents: true`). When turned off, `external_ask` and `external_worker_run` return `{ ok: false, code: "disabled", error: "Powertools external subagents are disabled in Settings." }`.
 - Permission tiers are strictly clamped downward to the user's configured `externalPermission` ceiling (`read-only`, `workspace-write`, `workspace-exec`). Native Codex maps `read-only` to `-s read-only` and `workspace-write`/`workspace-exec` to `-s workspace-write`, never bypassing approvals or sandboxing. Request only the minimum tier needed for the task.

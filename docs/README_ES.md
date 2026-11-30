@@ -224,6 +224,31 @@ Cada ajuste se aplica al instante en **Powertools -> Configuración** y se guard
 
 ## Registro de cambios
 
+### v2.19.0
+
+**Novedades**
+- `overview` Añade en Resumen un gráfico de anillo de uso por proyecto/espacio de trabajo y una lista de mapa de calor de 28 bloques con métricas de Tokens, Solicitudes y Costo (PR #167, gracias a `@hankexu`)
+- `ssh` Admite en ventanas Linux SSH respaldo cifrado multicuenta remoto, cambio con reconexión y atribución de uso por ventana de solicitud (#170 / PR #171, gracias a `@qimengdunjia`)
+- `sidebar` Añade al grupo fijado «En ejecución» retención opcional de chats sin leer, altura ajustable mediante arrastre o teclado y vista previa de respuestas al pasar el cursor (#165 / PR #172, gracias a `@FlowerOfFire`, `@openai0229`)
+- `translate` Añade en Avanzado la traducción automática opcional de títulos de nuevas conversaciones mediante renombrado local nativo, sin sobrescribir títulos existentes ni editados por el usuario (PR #175, gracias a `@everlst`)
+- `auto-allow` Añade en Estadísticas y chat la aprobación automática opcional de avisos de permisos (desactivada por defecto) con alcance configurable y restricción solo para modo Turbo (PR #166, gracias a `@shusfun`)
+- `windows` Añade en los ajustes de Proxy sin TUN un acceso directo de inicio directo en un paso en el escritorio de Windows para aplicar proxy y puerto de depuración desde el arranque en frío sin reiniciar (#168, gracias a `@wuyi-levard`)
+- `ui` Mejora el diseño en ventanas estrechas, las transiciones horizontales de contenido entre pestañas, la animación unificada de cierre de tarjetas flotantes y las barras de filtro fijas (PR #162, gracias a `@ChouChiu`)
+
+**Correcciones**
+- `subagent` Alinea el panel acoplado de subagentes al estilo nativo con cabecera minimalista de solo título y columna centrada de 680px, y elimina la pestaña redundante «Subagentes» de la barra superior
+- `subagent` Corrige la telemetría de ventana de contexto de subagentes leyendo en vivo `last_token_usage` y `model_context_window` del rollout de Codex y sumando los tokens de caché separados de Anthropic
+- `subagent` Evita que los subagentes externos de larga duración fallen por el límite MCP de 3 minutos mediante ejecución desacoplada en segundo plano, reanudación con `waitOnly` y watchdog de inactividad
+- `quota` Corrige las estimaciones bajas de cuota en cuentas recién iniciadas ya consumidas persistiendo marcas de brecha remota más allá de 16 puntos de control, relajando la detección de primera muestra y priorizando segmentos incrementales locales verificados
+- `accounts` Evita que las filas del menú emergente de cuentas en la barra lateral se aplasten y superpongan cuando hay más de 3 cuentas guardadas (#173, gracias a `@onekuta`)
+- `tooltip` Garantiza que los tooltips flotantes del pie de turno siempre se cierren al salir del elemento o de la ventana (#169, gracias a `@Hibioru421`)
+- `motion` Reproduce las animaciones de haz luminoso habilitadas explícitamente en el cuadro de entrada y la barra lateral incluso cuando está activo el modo de movimiento reducido del sistema (#174, gracias a `@YttriumWillow`)
+- `windows` Corrige automáticamente el archivo `sidecar.json` instalado apuntando a un `node.exe` local en ruta ASCII cuando los nombres de usuario no ASCII rompen `agy-node.cmd` de Antigravity (#138, gracias a `@xyjddd`)
+
+**Rendimiento**
+- `motion` Pausa el renderizado del haz luminoso del cuadro de entrada y de la esfera 3D de progreso cuando la ventana está oculta o sin foco (PR #162)
+- `sidebar` Limita el ámbito de observación del DOM para las vistas previas al pasar el cursor en lugar de observar todo el subárbol de `document.body`
+
 ### v2.18.0
 - **Subagentes (Powertools) (Beta, desactivado por defecto)**: Delega tareas locales de lectura/escritura, pruebas y revisión en el repositorio mediante MCP oficial (`agy-powertools_external`) y un Skill progresivo hacia OpenAI Codex local (con detección automática de la CLI independiente `codex` y los binarios integrados de `Codex Desktop` en Windows Store / macOS, descubrimiento dinámico de modelos con mayúsculas y minúsculas exactas y nivel de razonamiento por modelo) o hacia proveedores personalizados de cuatro protocolos, con sobrecarga cero de hooks `PreInvocation`.
 - **Panel lateral acoplado nativo, pestañas y espacio de trabajo a pantalla completa**: Añade en Resumen una sección compacta de `32px` llamada `Subagentes (Powertools)` con anillos de contexto y etiquetas de modelo exactas; al hacer clic se abre un panel acoplado integrado en la barra de pestañas nativa del panel auxiliar o se expande a un espacio de trabajo a pantalla completa que reutiliza Markdown nativo, bloques plegables y burbujas del usuario para razonamiento, llamadas a herramientas, diferencias de archivos `+X -Y`, ventanas emergentes de contexto y velocidad, mensajes de seguimiento y comandos copiables para retomar en terminal con Codex.

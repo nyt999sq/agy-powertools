@@ -78,14 +78,27 @@ function createMiniDom() {
         this.isConnected = false;
       },
       getBoundingClientRect() { return props.rect || { width: 16, height: 16 }; },
+      contains(target) {
+        for (let cur = target; cur; cur = cur.parentElement) {
+          if (cur === this) return true;
+        }
+        return false;
+      },
+      addEventListener() {},
+      removeEventListener() {},
       matches(sel) {
         return sel.split(',').some(part => {
           const s = part.trim();
           if (!s) return false;
           if (s === '*') return true;
           if (s === '.agy-sidebar-row') return this.className.split(/\s+/).includes('agy-sidebar-row');
+          if (s === '.react-tooltip') return this.className.split(/\s+/).includes('react-tooltip');
           if (s === 'button') return this.tagName === 'BUTTON';
           if (s === '[role="button"]') return this.getAttribute('role') === 'button';
+          if (s === '[role="tooltip"]') return this.getAttribute('role') === 'tooltip';
+          if (s === '[data-radix-popper-content-wrapper]') return this.hasAttribute('data-radix-popper-content-wrapper');
+          if (s === '[data-floating-ui-portal]') return this.hasAttribute('data-floating-ui-portal');
+          if (s === '[data-base-ui-portal]') return this.hasAttribute('data-base-ui-portal');
           if (s === 'a[href]' || s === 'a[href^="/c/"]' || s === 'a[href="/customizations"]') {
             const href = this.getAttribute('href') || '';
             if (s === 'a[href="/customizations"]') return this.tagName === 'A' && href === '/customizations';
@@ -135,9 +148,11 @@ function createMiniDom() {
     documentElement,
     createElementNS: (_,tag) => makeEl(tag),
     createElement: tag => makeEl(tag),
+    getElementById: id => documentElement.querySelectorAll('*').find(el => el.getAttribute('id') === id) || null,
     querySelectorAll: sel => documentElement.querySelectorAll(sel),
     querySelector: sel => documentElement.querySelector(sel),
-    addEventListener() {}
+    addEventListener() {},
+    removeEventListener() {}
   };
   return { document, makeEl, head, body, documentElement };
 }
@@ -317,7 +332,6 @@ test('sidebar monitor decorates running rows with flowing beam, hides only 4-dot
   vm.runInContext(monitorSrc, context);
 
   const css = context.__agySidebarMonitorHelpers.buildStylesheet();
-  assert.match(css, /@media \(prefers-reduced-motion: no-preference\)/);
   assert.match(css, /@keyframes agy-sb-sweep/);
   assert.match(css, /translate3d\(104%,0,0\)/);
   assert.match(css, /animation:agy-sb-sweep calc\(2\.8s \/ var\(--agy-sb-beam-speed,1\)\) linear infinite/);
@@ -362,7 +376,10 @@ test('sidebar monitor decorates running rows with flowing beam, hides only 4-dot
   assert.match(css, /html\[data-agy-sb-style="pulse-outside"\][^{]*\.agy-sb-plume\{[^}]*inset:4px 3px;[^}]*opacity:\.46;/);
   assert.match(css, /html\[data-agy-sb-style="pulse-outside"\][^{]*\.agy-sb-plume \.agy-sb-p1::before[^{]*\{[^}]*inset:-1px;[^}]*filter:blur\(4px\) saturate\(1\.32\) brightness\(\.94\);[^}]*opacity:\.86;/);
   assert.match(css, /html\[data-agy-sb-style="pulse-outside"\][^{]*\.agy-sb-plume \.agy-sb-p1::after[^{]*\{[^}]*inset:-2px;[^}]*filter:blur\(6px\) saturate\(1\.32\) brightness\(\.94\);[^}]*opacity:\.54;/);
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\)\{[^}]*animation:none!important/);
+  // Issue #174: opt-in sidebar beam animations must NOT be frozen by prefers-reduced-motion: reduce
+  assert.doesNotMatch(css, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/);
+  assert.doesNotMatch(css, /font-weight\s*:\s*\d+/);
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(monitorSrc), false);
   assert.deepEqual([...context.__agySidebarMonitorHelpers.BEAM_STYLES], ['sweep', 'pulse-inner', 'pulse-outside']);
   assert.equal(context.__agySidebarMonitorHelpers.resolveEffectiveStyle({}), 'sweep');
   assert.equal(context.__agySidebarMonitorHelpers.resolveEffectiveStyle({ sidebarRunningBeamStyle: 'pulse-inner' }), 'pulse-inner');
@@ -744,5 +761,737 @@ test('Settings panel renders sidebar running beam palette, hide-spinner toggle, 
   assert.equal(offNodes.find(n => n.props?.['data-testid'] === 'agy-setting-row-sidebarRunningBeamPalette'), undefined);
   assert.equal(offNodes.find(n => n.props?.['data-testid'] === 'agy-setting-sidebarHideNativeSpinner'), undefined);
   assert.ok(offNodes.find(n => n.props?.['data-testid'] === 'agy-setting-sidebarRunningGroup'));
+});
+
+test('sidebar monitor keeps unread chats in RunningGroup when sidebarRunningGroupKeepUnread is enabled, without beam decoration, and removes them once read', () => {
+  const { document, makeEl, body } = createMiniDom();
+  const makeRow = cid => {
+    const row = makeEl('DIV', { className: 'agy-sidebar-row flex items-center' });
+    row.append(makeEl('A', { attrs: { href: `/c/${cid}` } }));
+    body.append(row);
+    return row;
+  };
+  const rowRun = makeRow('c-run');
+  const rowUnread = makeRow('c-unread');
+
+  let runningList = [
+    { id: 'c-run', title: '运行中会话', projectId: 'p1', projectName: 'Alpha', status: 'running', activeSubagents: 0, stepCount: 5, updatedAtMs: 500 },
+    { id: 'c-stop', title: '停止中会话', projectId: 'p1', projectName: 'Alpha', status: 'stopping', activeSubagents: 0, stepCount: 4, updatedAtMs: 600 },
+    { id: 'c-wait', title: '待确认会话', projectId: 'p1', projectName: 'Alpha', status: 'waiting', activeSubagents: 0, stepCount: 3, updatedAtMs: 100 }
+  ];
+  let unreadList = [
+    { id: 'c-run', title: '运行中会话', projectId: 'p1', projectName: 'Alpha', status: 'unread', activeSubagents: 0, stepCount: 5, updatedAtMs: 500 },
+    { id: 'c-unread', title: '后台已完成未读', projectId: 'p2', projectName: 'Beta', status: 'unread', activeSubagents: 0, stepCount: 9, updatedAtMs: 300 }
+  ];
+  let opts = {
+    enabled: true,
+    language: 'zh-CN',
+    sidebarRunningBeam: true,
+    sidebarRunningGroup: true,
+    sidebarRunningGroupKeepUnread: false
+  };
+  let activeId = 'c-other';
+  const opened = [];
+  const navigated = [];
+
+  let stateSlot = false;
+  const context = vm.createContext({
+    document,
+    setTimeout,
+    clearTimeout,
+    React: {
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+      useSyncExternalStore: (_, getSnap) => getSnap(),
+      useState: init => [stateSlot, next => { stateSlot = typeof next === 'function' ? next(stateSlot) : next; }]
+    }
+  });
+  vm.runInContext(monitorSrc, context);
+
+  const monitor = context.__agySidebarMonitor({
+    document,
+    adapter: {
+      runningConversations: () => runningList,
+      unreadConversations: () => unreadList,
+      conversationDirectory: () => ({ byId: {} })
+    },
+    options: () => opts,
+    currentId: () => activeId,
+    isWindowFocused: () => true,
+    onConversationOpen: id => opened.push(id),
+    navigateToConversation: (id, proj) => navigated.push({ id, proj })
+  });
+
+  // Disabled by default: unread chats are NOT shown, order is waiting -> stopping -> running
+  monitor.sync(true);
+  let tree = monitor.RunningGroup();
+  let nodes = collectNodes(tree);
+  assert.deepEqual(
+    nodes.filter(n => n.props?.['data-testid'] === 'agy-sidebar-running-item').map(i => i.props['data-conversation-id']),
+    ['c-wait', 'c-stop', 'c-run']
+  );
+  assert.equal(collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-toggle')).includes('进行中'), true);
+  assert.equal(collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-toggle')).includes('未读'), false);
+
+  // Enabled: priority order is waiting -> unread -> stopping -> running (deduplicated by id)
+  // Header shows 未读 / 进行中; unread uses dot indicator without text; running uses 4-dot spinner
+  opts = { ...opts, sidebarRunningGroupKeepUnread: true };
+  monitor.sync(true);
+  assert.equal(rowRun.dataset.agySbRunning, 'true');
+  assert.equal(rowUnread.dataset.agySbRunning, undefined);
+  tree = monitor.RunningGroup();
+  nodes = collectNodes(tree);
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(collectText(tree)), false);
+  const toggleText = collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-toggle'));
+  assert.equal(toggleText.includes('未读 / 进行中'), true);
+  assert.equal(collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-count')), '4');
+  const items = nodes.filter(n => n.props?.['data-testid'] === 'agy-sidebar-running-item');
+  assert.deepEqual(items.map(i => i.props['data-conversation-id']), ['c-wait', 'c-unread', 'c-stop', 'c-run']);
+  assert.equal(items[1].props['data-agy-sb-running'], undefined);
+  assert.equal(items[1].props['data-status'], 'unread');
+  const unreadDot = collectNodes(items[1]).find(n => n.props?.['data-testid'] === 'agy-run-badge-unread');
+  assert.ok(unreadDot);
+  assert.equal(unreadDot.props.className, 'pt-run-unread-dot');
+  assert.equal(collectText(unreadDot), '');
+  assert.equal(unreadDot.props['aria-label'], '未读');
+  assert.equal(items[3].props['data-agy-sb-running'], 'true');
+  const runSpinner = collectNodes(items[3]).find(n => n.props?.['data-testid'] === 'agy-run-indicator-running');
+  assert.ok(runSpinner);
+  assert.equal(runSpinner.children.length, 4);
+
+  // Clicking unread item triggers open + navigation
+  items[1].props.onClick({ button: 0, preventDefault() {} });
+  assert.deepEqual(opened, ['c-unread']);
+  assert.deepEqual(navigated, [{ id: 'c-unread', proj: 'p2' }]);
+
+  // When running finishes and only unread remains: group stays visible with header 未读
+  runningList = [];
+  unreadList = [{ id: 'c-unread', title: '后台已完成未读', projectId: 'p2', projectName: 'Beta', status: 'unread', activeSubagents: 0, stepCount: 9 }];
+  monitor.sync(true);
+  tree = monitor.RunningGroup();
+  nodes = collectNodes(tree);
+  assert.equal(collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-toggle')).includes('未读'), true);
+  assert.equal(collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-toggle')).includes('进行中'), false);
+  assert.equal(collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-count')), '1');
+
+  // Once read (unread list empties), group hides cleanly
+  unreadList = [];
+  monitor.sync(true);
+  assert.equal(monitor.RunningGroup(), null);
+  monitor.dispose();
+});
+
+test('sidebar monitor shares Wave 3A native-client single unread source of truth across unreadCount, unreadConversations, and RunningGroup', () => {
+  const { document } = createMiniDom();
+  const summaries = {
+    'c-run': { status: 2, summary: 'Running Chat', stepCount: 4, lastModifiedTime: { seconds: 500 }, annotations: { lastUserViewTime: { seconds: 100 } } },
+    'c-sub-host': { status: 1, summary: 'Subagent Host', stepCount: 3, lastModifiedTime: { seconds: 450 }, annotations: { lastUserViewTime: { seconds: 100 } } },
+    'c-sub-child': { status: 2, parentConversationId: 'c-sub-host', nestingDepth: 1, lastModifiedTime: { seconds: 460 } },
+    'c-unread-bg': { status: 1, summary: 'Background Finished', stepCount: 7, lastModifiedTime: { seconds: 400 }, annotations: { lastUserViewTime: { seconds: 200 } } },
+    'c-manual': { status: 1, summary: 'Manually Unread', stepCount: 2, lastModifiedTime: { seconds: 300 }, annotations: { markedAsUnread: true, lastUserViewTime: { seconds: 350 } } },
+    'c-active-finished': { status: 1, summary: 'Active Finished While Blurred', stepCount: 5, lastModifiedTime: { seconds: 350 }, annotations: { lastUserViewTime: { seconds: 350 } } },
+    'c-archived': { status: 1, summary: 'Archived Unread', lastModifiedTime: { seconds: 400 }, annotations: { archived: true, markedAsUnread: true } }
+  };
+  const reduxStore = {
+    getState: () => ({
+      trajectorySummaries: { summaries },
+      conversation: { localLastViewedTimes: {} },
+      projects: { projects: {} }
+    }),
+    dispatch() {},
+    subscribe: () => () => {}
+  };
+  const providerEl = { '__reactFiber$fixture': { tag: 10, type: {}, memoizedProps: { value: { store: reduxStore } }, return: null } };
+  const clientDoc = { ...document, querySelector: () => providerEl, querySelectorAll: () => [] };
+  let activeId = 'c-active-finished';
+  let focused = false;
+  let extraIds = ['c-active-finished'];
+  let stateSlot = false;
+  const context = vm.createContext({
+    document: clientDoc,
+    location: { get pathname() { return `/c/${activeId}`; } },
+    setTimeout,
+    clearTimeout,
+    React: {
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+      useSyncExternalStore: (_, getSnap) => getSnap(),
+      useState: init => [stateSlot, next => { stateSlot = typeof next === 'function' ? next(stateSlot) : next; }]
+    }
+  });
+  vm.runInContext(clientSrc, context);
+  vm.runInContext(monitorSrc, context);
+
+  const adapter = context.__agyNativeAdapter;
+  const monitor = context.__agySidebarMonitor({
+    document,
+    adapter,
+    options: () => ({ enabled: true, language: 'en', sidebarRunningGroup: true, sidebarRunningGroupKeepUnread: true, sidebarRunningBeam: false }),
+    currentId: () => activeId,
+    isWindowFocused: () => focused,
+    unfocusedFinishedIds: () => extraIds
+  });
+
+  // Unfocused: c-unread-bg, c-manual, c-active-finished are unread (3); c-run and c-sub-host are running (2)
+  monitor.sync(true);
+  let adapterUnreadCount = adapter.unreadCount(activeId, focused, extraIds);
+  let adapterUnreadList = adapter.unreadConversations(activeId, focused, extraIds);
+  let groupItems = monitor.getGroupItems();
+  let groupUnreadItems = groupItems.filter(it => it.status === 'unread');
+  assert.equal(adapterUnreadCount, 3);
+  assert.equal(adapterUnreadList.length, adapterUnreadCount);
+  assert.deepEqual(groupUnreadItems.map(it => it.id), adapterUnreadList.map(it => it.id));
+  assert.equal(collectText(collectNodes(monitor.RunningGroup()).find(n => n.props?.['data-testid'] === 'agy-sidebar-running-count')), String(2 + adapterUnreadCount));
+
+  // Window regains focus and clears extraIds: c-active-finished is no longer unread in BOTH adapter and monitor
+  focused = true;
+  extraIds = [];
+  monitor.sync(true);
+  adapterUnreadCount = adapter.unreadCount(activeId, focused, extraIds);
+  adapterUnreadList = adapter.unreadConversations(activeId, focused, extraIds);
+  groupUnreadItems = monitor.getGroupItems().filter(it => it.status === 'unread');
+  assert.equal(adapterUnreadCount, 2);
+  assert.deepEqual(groupUnreadItems.map(it => it.id), adapterUnreadList.map(it => it.id));
+  assert.equal(adapter.conversationSummary('c-unread-bg', activeId, focused, extraIds)?.status, 'unread');
+  assert.equal(adapter.conversationSummary('c-active-finished', activeId, focused, extraIds)?.status, 'idle');
+  assert.equal(adapter.conversationSummary('c-sub-host', activeId, focused, extraIds)?.status, 'running');
+  monitor.dispose();
+
+  // Optional callbacks omitted: monitor still works gracefully with minimal env
+  const minimal = context.__agySidebarMonitor({
+    document,
+    adapter,
+    options: () => ({ enabled: true, language: 'en', sidebarRunningGroup: true, sidebarRunningGroupKeepUnread: true }),
+    currentId: () => activeId
+  });
+  minimal.sync(true);
+  assert.ok(minimal.RunningGroup());
+  minimal.dispose();
+});
+
+test('sidebar monitor supports drag-resizing, keyboard resizing, Home/double-click reset, and localStorage persistence for RunningGroup height', () => {
+  const { document } = createMiniDom();
+  const storage = new Map();
+  const winListeners = new Map();
+  const win = {
+    innerHeight: 1000,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    emit(type, evt) {
+      for (const fn of [...(winListeners.get(type) || [])]) fn(evt);
+    }
+  };
+  let stateSlot = false;
+  const context = vm.createContext({
+    document,
+    window: win,
+    localStorage: {
+      getItem: k => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: k => storage.delete(k)
+    },
+    setTimeout,
+    clearTimeout,
+    React: {
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+      useSyncExternalStore: (_, getSnap) => getSnap(),
+      useState: init => [stateSlot, next => { stateSlot = typeof next === 'function' ? next(stateSlot) : next; }]
+    }
+  });
+  vm.runInContext(monitorSrc, context);
+
+  const runningList = [
+    { id: 'c-1', title: 'Chat 1', projectId: 'p1', projectName: 'Alpha', status: 'running', activeSubagents: 0, stepCount: 3 }
+  ];
+  const createMon = () => context.__agySidebarMonitor({
+    document,
+    window: win,
+    adapter: { runningConversations: () => runningList, unreadConversations: () => [], conversationDirectory: () => ({ byId: {} }) },
+    options: () => ({ enabled: true, language: 'zh-CN', sidebarRunningGroup: true, sidebarRunningBeam: false }),
+    currentId: () => ''
+  });
+
+  const mon1 = createMon();
+  mon1.sync(true);
+  let nodes = collectNodes(mon1.RunningGroup());
+  let listNode = nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list');
+  let handleNode = nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-resize');
+  assert.equal(listNode.props.style.maxHeight, '212px');
+  assert.ok(handleNode);
+
+  // Drag down by 140px from 212px -> 352px and persist on pointerup
+  handleNode.props.onPointerDown({
+    button: 0,
+    clientY: 200,
+    preventDefault() {},
+    stopPropagation() {},
+    currentTarget: { parentElement: { querySelector: () => ({ getBoundingClientRect: () => ({ height: 212 }) }) } }
+  });
+  win.emit('pointermove', { clientY: 340 });
+  nodes = collectNodes(mon1.RunningGroup());
+  assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list').props.style.maxHeight, '352px');
+  assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-resize').props['data-resizing'], 'true');
+  win.emit('pointerup', {});
+  assert.equal(storage.get('agy-powertools:sidebar-running-group-height'), '352');
+  assert.equal(winListeners.get('pointermove')?.size || 0, 0);
+
+  // New monitor instance restores persisted height
+  mon1.dispose();
+  const mon2 = createMon();
+  mon2.sync(true);
+  nodes = collectNodes(mon2.RunningGroup());
+  assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list').props.style.maxHeight, '352px');
+
+  // Keyboard ArrowUp shrinks by 24px; ArrowDown grows by 24px; Home resets to 212px
+  handleNode = nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-resize');
+  handleNode.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
+  nodes = collectNodes(mon2.RunningGroup());
+  assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list').props.style.maxHeight, '328px');
+  assert.equal(storage.get('agy-powertools:sidebar-running-group-height'), '328');
+
+  handleNode = nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-resize');
+  handleNode.props.onKeyDown({ key: 'ArrowDown', preventDefault() {} });
+  nodes = collectNodes(mon2.RunningGroup());
+  assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list').props.style.maxHeight, '352px');
+
+  handleNode = nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-resize');
+  handleNode.props.onKeyDown({ key: 'Home', preventDefault() {} });
+  nodes = collectNodes(mon2.RunningGroup());
+  assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list').props.style.maxHeight, '212px');
+  assert.equal(storage.has('agy-powertools:sidebar-running-group-height'), false);
+
+  // Grow again and double-click resets to 212px
+  handleNode = nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-resize');
+  handleNode.props.onKeyDown({ key: 'ArrowDown', preventDefault() {} });
+  assert.equal(storage.get('agy-powertools:sidebar-running-group-height'), '236');
+  handleNode = collectNodes(mon2.RunningGroup()).find(n => n.props?.['data-testid'] === 'agy-sidebar-running-resize');
+  handleNode.props.onDoubleClick({ preventDefault() {} });
+  nodes = collectNodes(mon2.RunningGroup());
+  assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list').props.style.maxHeight, '212px');
+  assert.equal(storage.has('agy-powertools:sidebar-running-group-height'), false);
+  mon2.dispose();
+});
+
+test('sidebar monitor renders 150ms cold-hover reply preview card with 40-entry LRU, knownRev request fallback, and Markdown stripping', async () => {
+  const { document, body } = createMiniDom();
+  const win = { innerWidth: 1280, innerHeight: 800 };
+  const scheduled = [];
+  let timerSeq = 1;
+  let stateSlot = false;
+  const context = vm.createContext({
+    document,
+    window: win,
+    setTimeout: (fn, ms) => {
+      const entry = { id: timerSeq++, fn, ms, cleared: false };
+      scheduled.push(entry);
+      return entry.id;
+    },
+    clearTimeout: id => {
+      const entry = scheduled.find(t => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    React: {
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+      useSyncExternalStore: (_, getSnap) => getSnap(),
+      useState: init => [stateSlot, next => { stateSlot = typeof next === 'function' ? next(stateSlot) : next; }]
+    }
+  });
+  vm.runInContext(monitorSrc, context);
+
+  const now = Date.now();
+  const requestCalls = [];
+  let unreadItems = Array.from({ length: 42 }, (_, idx) => ({
+    id: `c-${idx}`,
+    title: idx === 0 ? 'Chat2DB Local Bug' : `Chat ${idx}`,
+    projectId: 'p1',
+    projectName: 'chat2db',
+    status: 'unread',
+    activeSubagents: 0,
+    stepCount: 42,
+    updatedAtMs: now - idx * 1000
+  }));
+
+  const monitor = context.__agySidebarMonitor({
+    document,
+    window: win,
+    adapter: {
+      runningConversations: () => [],
+      unreadConversations: () => unreadItems,
+      conversationDirectory: () => ({ byId: {} })
+    },
+    options: () => ({ enabled: true, language: 'en', sidebarRunningGroup: true, sidebarRunningGroupKeepUnread: true, sidebarRunningBeam: false }),
+    currentId: () => '',
+    request: async (method, params) => {
+      requestCalls.push({ method, params });
+      if (params.knownRev === 7) return { unchanged: true };
+      return {
+        stateRev: 7,
+        turns: [{
+          turnNumber: 6,
+          prompt: 'Fix the **timeout** in `pool.js`',
+          assistantPreview: '### Done\nUpdated [pool.js](file:///pool.js) ![icon](x.png) to release idle handles cleanly.',
+          completedAtMs: now
+        }]
+      };
+    }
+  });
+
+  monitor.sync(true);
+  const itemNodes = collectNodes(monitor.RunningGroup()).filter(n => n.props?.['data-testid'] === 'agy-sidebar-running-item');
+  assert.equal(itemNodes[0].props['data-pt-tip'], undefined);
+
+  const fakeAnchor = {
+    getBoundingClientRect: () => ({ left: 8, right: 240, top: 300, width: 232, height: 42 }),
+    closest: () => ({ getBoundingClientRect: () => ({ left: 0, right: 252, top: 120, width: 252, height: 300 }) })
+  };
+
+  // Cold hover waits 150ms before opening
+  itemNodes[0].props.onPointerEnter({ currentTarget: fakeAnchor });
+  assert.equal(body.children.find(el => el.getAttribute?.('data-testid') === 'agy-sidebar-hover-card'), undefined);
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].ms, 150);
+  scheduled[0].fn();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const card = body.children.find(el => el.getAttribute?.('data-testid') === 'agy-sidebar-hover-card');
+  assert.ok(card);
+  assert.equal(card.getAttribute('data-open'), 'true');
+  assert.equal(card.style.left, '262px');
+  const collectDomText = el => `${el?.textContent || ''} ${(el?.children || []).map(collectDomText).join(' ')}`;
+  const cardText = collectDomText(card);
+  assert.equal(cardText.includes('Chat2DB Local Bug'), true);
+  assert.equal(cardText.includes('chat2db'), true);
+  assert.equal(cardText.includes('Updated '), true);
+  assert.equal(cardText.includes('Unread'), true);
+  assert.equal(cardText.includes('Fix the timeout in pool.js'), true);
+  assert.equal(cardText.includes('Done Updated pool.js icon to release idle handles cleanly.'), true);
+  assert.equal(cardText.includes('1 / 1') || cardText.includes('6 / 1'), true);
+  assert.equal(requestCalls.length, 1);
+  assert.equal(requestCalls[0].method, 'state');
+  assert.equal(requestCalls[0].params.conversationId, 'c-0');
+  assert.equal(requestCalls[0].params.knownRev, undefined);
+
+  // Re-hovering same stepCount uses previewCache without refetching
+  itemNodes[0].props.onPointerLeave();
+  assert.equal(card.getAttribute('data-open'), null);
+  itemNodes[0].props.onPointerEnter({ currentTarget: fakeAnchor });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(card.getAttribute('data-open'), 'true');
+  assert.equal(requestCalls.length, 1);
+
+  // Updating stepCount invalidates previewCache key and sends knownRev=7 on request fallback
+  unreadItems = unreadItems.map((it, idx) => (idx === 0 ? { ...it, stepCount: 43 } : it));
+  monitor.sync(true);
+  const refreshedNodes = collectNodes(monitor.RunningGroup()).filter(n => n.props?.['data-testid'] === 'agy-sidebar-running-item');
+  refreshedNodes[0].props.onPointerEnter({ currentTarget: fakeAnchor });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requestCalls.length, 2);
+  assert.equal(requestCalls[1].params.knownRev, 7);
+
+  // Fill 40 more distinct items to verify 40-entry LRU eviction
+  for (let i = 1; i <= 40; i++) {
+    refreshedNodes[i].props.onPointerEnter({ currentTarget: fakeAnchor });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const callsAfterFill = requestCalls.length;
+  // c-40 is hot in LRU -> no fetch
+  refreshedNodes[40].props.onPointerEnter({ currentTarget: fakeAnchor });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requestCalls.length, callsAfterFill);
+  // c-0 was evicted from 40-entry previewCache -> triggers fetch
+  refreshedNodes[0].props.onPointerEnter({ currentTarget: fakeAnchor });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requestCalls.length, callsAfterFill + 1);
+
+  monitor.dispose();
+  assert.equal(body.children.some(el => el.getAttribute?.('data-testid') === 'agy-sidebar-hover-card'), false);
+});
+
+test('sidebar monitor extends hover preview to native .agy-sidebar-row without observing document.body subtree or reading layout on mutations, and dismisses cleanly', async () => {
+  const { document, makeEl, body, documentElement } = createMiniDom();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const docElListeners = new Map();
+  document.addEventListener = (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, new Set());
+    docListeners.get(type).add(fn);
+  };
+  document.removeEventListener = (type, fn) => {
+    docListeners.get(type)?.delete(fn);
+  };
+  documentElement.addEventListener = (type, fn) => {
+    if (!docElListeners.has(type)) docElListeners.set(type, new Set());
+    docElListeners.get(type).add(fn);
+  };
+  documentElement.removeEventListener = (type, fn) => {
+    docElListeners.get(type)?.delete(fn);
+  };
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    }
+  };
+  const emitDoc = (type, evt) => {
+    for (const fn of [...(docListeners.get(type) || [])]) fn(evt);
+  };
+  const emitWin = (type, evt) => {
+    for (const fn of [...(winListeners.get(type) || [])]) fn(evt);
+  };
+
+  const row = makeEl('DIV', { className: 'agy-sidebar-row', rect: { left: 8, right: 244, top: 360, width: 236, height: 32 } });
+  const link = makeEl('A', { attrs: { href: '/c/c-native-idle' }, textContent: 'Ottermind Revenue' });
+  const pinBtn = makeEl('BUTTON', { attrs: { 'aria-label': 'Pin' } });
+  row.append(link);
+  row.append(pinBtn);
+  body.append(row);
+
+  let tipLayoutReads = 0;
+  const nativeTip = makeEl('DIV', {
+    attrs: { role: 'tooltip' },
+    textContent: 'Ottermind Revenue OtterMind Updated 17:14 Unread'
+  });
+  nativeTip.getBoundingClientRect = () => {
+    tipLayoutReads++;
+    return { left: 254, right: 470, top: 356, width: 216, height: 96 };
+  };
+  body.append(nativeTip);
+
+  const observedCalls = [];
+  let activeObserverCb = null;
+  class SpyMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      activeObserverCb = cb;
+    }
+    observe(target, opts) {
+      observedCalls.push({ target, opts });
+    }
+    disconnect() {}
+  }
+
+  let stateSlot = false;
+  const context = vm.createContext({
+    document,
+    window: win,
+    MutationObserver: SpyMutationObserver,
+    setTimeout: fn => { fn(); return 1; },
+    clearTimeout() {},
+    React: {
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+      useSyncExternalStore: (_, getSnap) => getSnap(),
+      useState: init => [stateSlot, next => { stateSlot = typeof next === 'function' ? next(stateSlot) : next; }]
+    }
+  });
+  vm.runInContext(monitorSrc, context);
+
+  const now = Date.now();
+  const monitor = context.__agySidebarMonitor({
+    document,
+    window: win,
+    adapter: {
+      runningConversations: () => [],
+      unreadConversations: () => [],
+      conversationSummary: id => id === 'c-native-idle'
+        ? { id, title: 'Ottermind Revenue', projectId: 'p1', projectName: 'OtterMind', status: 'idle', activeSubagents: 0, stepCount: 211, updatedAtMs: now }
+        : null,
+      conversationDirectory: () => ({ byId: {} })
+    },
+    options: () => ({ enabled: true, language: 'en', sidebarRunningGroup: true, sidebarRunningBeam: false }),
+    currentId: () => '',
+    loadConversationPreview: async () => ({
+      turnCount: 4,
+      turnNumber: 4,
+      prompt: 'Check revenue query',
+      assistantPreview: 'Verified SQL aggregation against March cohort.',
+      timeMs: now
+    })
+  });
+
+  monitor.sync(true);
+  emitDoc('pointerover', { target: link });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // CRITICAL FIX #2: NEVER observe document.body or documentElement, NEVER observe subtree: true, and NEVER read layout on native tooltip candidates
+  assert.equal(observedCalls.some(c => c.target === body || c.target === documentElement), false);
+  assert.equal(observedCalls.some(c => c.opts?.subtree === true), false);
+  assert.equal(tipLayoutReads, 0);
+
+  const card = body.children.find(el => el.getAttribute?.('data-testid') === 'agy-sidebar-hover-card');
+  assert.ok(card);
+  assert.equal(card.getAttribute('data-open'), 'true');
+  assert.equal(nativeTip.getAttribute('data-agy-native-hc-suppressed'), 'true');
+  const collectDomText = el => `${el?.textContent || ''} ${(el?.children || []).map(collectDomText).join(' ')}`;
+  const txt = collectDomText(card);
+  assert.equal(txt.includes('Ottermind Revenue'), true);
+  assert.equal(txt.includes('OtterMind'), true);
+  assert.equal(txt.includes('Check revenue query'), true);
+  assert.equal(txt.includes('Verified SQL aggregation against March cohort.'), true);
+  assert.equal(txt.includes('Unread'), false);
+
+  // Narrow attribute mutation on hovered link suppresses a dynamically referenced aria-describedby tooltip without layout reads
+  const lateTip = makeEl('DIV', { attrs: { id: 'radix-tip-1' }, textContent: 'Ottermind Revenue' });
+  body.append(lateTip);
+  link.setAttribute('aria-describedby', 'radix-tip-1');
+  activeObserverCb?.();
+  assert.equal(lateTip.getAttribute('data-agy-native-hc-suppressed'), 'true');
+  assert.equal(tipLayoutReads, 0);
+
+  // Escape key dismisses hover card and restores suppressed native tooltips
+  emitDoc('keydown', { key: 'Escape' });
+  assert.equal(card.getAttribute('data-open'), null);
+  assert.equal(nativeTip.getAttribute('data-agy-native-hc-suppressed'), null);
+  assert.equal(lateTip.getAttribute('data-agy-native-hc-suppressed'), null);
+
+  // Re-hover then dismiss via window blur
+  emitDoc('pointerover', { target: link });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(card.getAttribute('data-open'), 'true');
+  emitWin('blur', {});
+  assert.equal(card.getAttribute('data-open'), null);
+
+  // Hovering Pin button inside the native row hides hover card and restores native tooltips
+  emitDoc('pointerover', { target: link });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(card.getAttribute('data-open'), 'true');
+  emitDoc('pointerover', { target: pinBtn });
+  assert.equal(card.getAttribute('data-open'), null);
+  assert.equal(nativeTip.getAttribute('data-agy-native-hc-suppressed'), null);
+
+  monitor.dispose();
+  assert.equal(docListeners.get('pointerover')?.size || 0, 0);
+  assert.equal(docListeners.get('keydown')?.size || 0, 0);
+  assert.equal(winListeners.get('blur')?.size || 0, 0);
+  assert.equal(docElListeners.get('pointerleave')?.size || 0, 0);
+});
+
+test('sidebar monitor retains opened unread item in-place until switched away, freezes removals while pointer is in group, and flushes on pointer leave', () => {
+  const { document } = createMiniDom();
+  let stateSlot = false;
+  const context = vm.createContext({
+    document,
+    setTimeout,
+    clearTimeout,
+    React: {
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+      useSyncExternalStore: (_, getSnap) => getSnap(),
+      useState: init => [stateSlot, next => { stateSlot = typeof next === 'function' ? next(stateSlot) : next; }]
+    }
+  });
+  vm.runInContext(monitorSrc, context);
+
+  let activeId = 'c-other';
+  let runningList = [];
+  let unreadList = [
+    { id: 'c-u1', title: 'Unread 1', projectId: 'p1', projectName: 'Alpha', status: 'unread', activeSubagents: 0, stepCount: 10, updatedAtMs: 200 },
+    { id: 'c-u2', title: 'Unread 2', projectId: 'p1', projectName: 'Alpha', status: 'unread', activeSubagents: 0, stepCount: 8, updatedAtMs: 100 }
+  ];
+  const monitor = context.__agySidebarMonitor({
+    document,
+    adapter: {
+      runningConversations: () => runningList,
+      unreadConversations: () => unreadList.filter(it => it.id !== activeId),
+      conversationDirectory: () => ({ byId: {} })
+    },
+    options: () => ({ enabled: true, language: 'en', sidebarRunningGroup: true, sidebarRunningGroupKeepUnread: true, sidebarRunningBeam: false }),
+    currentId: () => activeId,
+    navigateToConversation: id => { activeId = id; }
+  });
+
+  monitor.sync(true);
+  let tree = monitor.RunningGroup();
+  let nodes = collectNodes(tree);
+  assert.equal(collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-count')), '2');
+
+  // Pointer enters group and user clicks c-u1: c-u1 stays in-place as current read (no jump, badge drops to 1)
+  tree.props.onPointerEnter();
+  let items = nodes.filter(n => n.props?.['data-testid'] === 'agy-sidebar-running-item');
+  items[0].props.onClick({ button: 0, preventDefault() {} });
+  monitor.sync(true);
+  tree = monitor.RunningGroup();
+  nodes = collectNodes(tree);
+  items = nodes.filter(n => n.props?.['data-testid'] === 'agy-sidebar-running-item');
+  assert.deepEqual(items.map(i => i.props['data-conversation-id']), ['c-u1', 'c-u2']);
+  assert.equal(items[0].props['data-status'], 'read');
+  assert.equal(items[0].props['aria-current'], 'page');
+  assert.equal(collectNodes(items[0]).find(n => n.props?.['data-testid'] === 'agy-run-badge-unread'), undefined);
+  assert.equal(collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-count')), '1');
+
+  // While pointer stays inside group, user clicks c-u2: c-u1 remains frozen in place (zero shift!)
+  items[1].props.onClick({ button: 0, preventDefault() {} });
+  unreadList = [];
+  monitor.sync(true);
+  tree = monitor.RunningGroup();
+  nodes = collectNodes(tree);
+  items = nodes.filter(n => n.props?.['data-testid'] === 'agy-sidebar-running-item');
+  assert.deepEqual(items.map(i => i.props['data-conversation-id']), ['c-u1', 'c-u2']);
+  assert.equal(items[0].props['data-status'], 'read');
+  assert.equal(items[0].props['aria-current'], undefined);
+  assert.equal(items[1].props['data-status'], 'read');
+  assert.equal(items[1].props['aria-current'], 'page');
+  assert.equal(collectText(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-count')), '0');
+
+  // Pointer leaves group: non-current c-u1 flushes out, while current c-u2 stays pinned!
+  tree.props.onPointerLeave();
+  tree = monitor.RunningGroup();
+  nodes = collectNodes(tree);
+  items = nodes.filter(n => n.props?.['data-testid'] === 'agy-sidebar-running-item');
+  assert.deepEqual(items.map(i => i.props['data-conversation-id']), ['c-u2']);
+  assert.equal(items[0].props['aria-current'], 'page');
+
+  // Sending a reply in c-u2 smoothly transitions it back to running in-place
+  runningList = [{ id: 'c-u2', title: 'Unread 2', projectId: 'p1', projectName: 'Alpha', status: 'running', activeSubagents: 0, stepCount: 9, updatedAtMs: 300 }];
+  monitor.sync(true);
+  tree = monitor.RunningGroup();
+  items = collectNodes(tree).filter(n => n.props?.['data-testid'] === 'agy-sidebar-running-item');
+  assert.equal(items[0].props['data-status'], 'running');
+
+  // When c-u2 finishes and user switches away to c-other, group hides cleanly
+  runningList = [];
+  activeId = 'c-other';
+  monitor.sync(true);
+  assert.equal(monitor.RunningGroup(), null);
+  monitor.dispose();
+});
+
+test('Issue #174: opt-in sidebarRunningBeam animations play unconditionally under prefers-reduced-motion: reduce', () => {
+  const { document } = createMiniDom();
+  const context = vm.createContext({ document, setTimeout, clearTimeout });
+  vm.runInContext(monitorSrc, context);
+  const css = context.__agySidebarMonitorHelpers.buildStylesheet();
+
+  // Extract all @media (...prefers-reduced-motion...) blocks and verify none gate or freeze sidebar beam selectors
+  const reducedMotionBlocks = [];
+  const re = /@media\s*\([^)]*prefers-reduced-motion[^)]*\)\s*\{/g;
+  let match;
+  while ((match = re.exec(css)) !== null) {
+    let depth = 1;
+    let idx = match.index + match[0].length;
+    while (idx < css.length && depth > 0) {
+      if (css[idx] === '{') depth++;
+      else if (css[idx] === '}') depth--;
+      idx++;
+    }
+    reducedMotionBlocks.push(css.slice(match.index, idx));
+  }
+
+  for (const block of reducedMotionBlocks) {
+    assert.doesNotMatch(block, /\.agy-sb-slide|\.agy-sb-p1|\.agy-sb-p2|\.agy-sb-p3|agy-sb-sweep|agy-sb-hue/);
+  }
+  assert.doesNotMatch(css, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/);
+  // Sweep and pulse-inner/pulse-outside beam animations remain active at top level
+  assert.match(css, /\.agy-sb-slide\{animation:agy-sb-sweep calc\(2\.8s \/ var\(--agy-sb-beam-speed,1\)\) linear infinite\}/);
+  assert.match(css, /animation:agy-sb-hue calc\(10s \/ var\(--agy-sb-beam-speed,1\)\) linear infinite;/);
+  assert.match(css, /animation:agy-sb-p1 calc\(4\.1s \/ var\(--agy-sb-beam-speed,1\)\) ease-in-out infinite;/);
+  assert.match(css, /animation:agy-sb-p2 calc\(5\.7s \/ var\(--agy-sb-beam-speed,1\)\) ease-in-out calc\(-1\.9s \/ var\(--agy-sb-beam-speed,1\)\) infinite;/);
+  assert.match(css, /animation:agy-sb-p3 calc\(7\.3s \/ var\(--agy-sb-beam-speed,1\)\) ease-in-out calc\(-3\.8s \/ var\(--agy-sb-beam-speed,1\)\) infinite;/);
 });
 

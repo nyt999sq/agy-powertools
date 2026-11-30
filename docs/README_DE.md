@@ -224,6 +224,31 @@ Alle Einstellungen greifen sofort unter **Powertools -> Einstellungen** und werd
 
 ## Changelog
 
+### v2.19.0
+
+**Neue Funktionen**
+- `overview` Ergänzt in der Übersicht ein Projekt-/Workspace-Nutzungsringdiagramm und eine 28-Slot-Aktivitäts-Heatmap mit Wechsel zwischen Tokens, Anfragen und Kosten (PR #167, danke an `@hankexu`)
+- `ssh` Unterstützt in Linux-SSH-Fenstern verschlüsselte Remote-Multi-Account-Backups, Account-Wechsel mit Wiederverbindung und Nutzungszuordnung je Anfragezeitraum (#170 / PR #171, danke an `@qimengdunjia`)
+- `sidebar` Erweitert die angeheftete „Läuft“-Überwachungsgruppe um optionales Behalten ungelesener Chats, anpassbare Listenhöhe per Ziehen/Tastatur und Hover-Antwortvorschau (#165 / PR #172, danke an `@FlowerOfFire`, `@openai0229`)
+- `translate` Fügt unter „Erweitert“ eine optionale automatische Übersetzung neuer Konversationstitel per nativer lokaler Umbenennung hinzu, ohne bestehende oder manuell geänderte Titel zu überschreiben (PR #175, danke an `@everlst`)
+- `auto-allow` Fügt unter „Statistik & Chat“ eine standardmäßig deaktivierte automatische Genehmigung von Berechtigungsabfragen mit konfigurierbarem Umfang und Nur-Turbo-Option hinzu (PR #166, danke an `@shusfun`)
+- `windows` Fügt in den Einstellungen des App-Proxys ohne TUN eine einstufige Windows-Desktop-Direktstart-Verknüpfung hinzu, die Proxy- und Debug-Flags direkt beim Kaltstart ohne Neustart anwendet (#168, danke an `@wuyi-levard`)
+- `ui` Verfeinert schmale Fensterlayouts, horizontale Tab-Inhaltsübergänge, einheitliche Popover-Schließanimationen und fixierte Filterleisten (PR #162, danke an `@ChouChiu`)
+
+**Fehlerbehebungen**
+- `subagent` Gleicht das angedockte Subagenten-Panel mit reduzierter Titelleiste und zentrierter 680px-Spalte an den nativen Stil an und entfernt den redundanten „Subagenten“-Tab in der oberen Leiste
+- `subagent` Behebt fehlerhafte Kontextfenster-Telemetrie bei Subagenten durch Live-Auslesen von Codex-Rollout `last_token_usage` und `model_context_window` sowie korrektes Summieren getrennter Anthropic-Cache-Tokens
+- `subagent` Verhindert Abbrüche langlaufender externer Subagenten am 3-Minuten-MCP-Limit durch entkoppelte Hintergrundausführung, `waitOnly`-Fortsetzung und einen Inaktivitäts-Watchdog
+- `quota` Behebt zu niedrige Kontingentschätzungen bei neu angemeldeten, bereits beanspruchten Konten durch dauerhafte Remote-Lücken-Flags über 16 Checkpoints hinaus, lockerere Erstproben-Erkennung und Vorrang verifizierter lokaler Inkremente
+- `accounts` Verhindert, dass sich Zeilen im Konten-Popover der Seitenleiste bei mehr als 3 gespeicherten Konten zusammendrücken und überlappen (#173, danke an `@onekuta`)
+- `tooltip` Stellt sicher, dass Hover-Tooltips in der Fußzeile jeder Runde beim Verlassen des Ziels oder Fensters zuverlässig schließen (#169, danke an `@Hibioru421`)
+- `motion` Spielt manuell aktivierte Eingabefeld- und Seitenleisten-Leuchtstreifen auch dann ab, wenn im Betriebssystem reduzierte Bewegung aktiviert ist (#174, danke an `@YttriumWillow`)
+- `windows` Patcht die installierte `sidecar.json` automatisch auf eine lokale ASCII-`node.exe`, wenn Nicht-ASCII-Benutzernamen Antigravitys `agy-node.cmd` blockieren (#138, danke an `@xyjddd`)
+
+**Leistung**
+- `motion` Pausiert die Eingabefeld-Leuchtanimation und die 3D-Fortschrittskugel, sobald das Fenster verborgen oder nicht fokussiert ist (PR #162)
+- `sidebar` Begrenzt die DOM-Beobachtung für Hover-Antwortvorschauen gezielt statt den gesamten `document.body`-Teilbaum zu überwachen
+
 ### v2.18.0
 - **Subagenten (Powertools) (Beta, standardmäßig aus)**: Delegiert Lese-, Schreib-, Test- und Review-Aufgaben im lokalen Repository über offizielles MCP (`agy-powertools_external`) und einen progressiven Skill an lokales OpenAI Codex (automatische Erkennung der eigenständigen `codex`-CLI sowie der in Windows Store / macOS `Codex Desktop` gebündelten Binärdateien mit dynamischer Modellerkennung in Originalschreibweise und modellbezogener Denkintensität) oder an eigene Anbieter über vier Protokolle, ganz ohne `PreInvocation`-Hook-Overhead.
 - **Natives angedocktes Seitenpanel, Tabs und Vollbild-Arbeitsbereich**: Ergänzt in der Übersicht einen kompakten `32px`-Abschnitt `Subagenten (Powertools)` mit Kontextringen und exakten Modell-Badges; ein Klick öffnet ein angedocktes, in die native Aux-Pane-Tableiste integriertes Panel oder erweitert es zum Vollbild-Arbeitsbereich mit nativem Markdown, ausklappbaren Blöcken und Benutzerblasen für Denkprozesse, Tool-Aufrufe, `+X -Y`-Datei-Diffs, Kontext-/Geschwindigkeits-Popovers, Folge-Nachrichten sowie kopierbare Codex-Terminal-Fortsetzungsbefehle.

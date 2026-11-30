@@ -181,6 +181,7 @@ test('multi-machine sync merges 3 machines sharing one accountEmail, deduplicate
       async dashboard(host) {
         assert.equal(host, 'nas');
         return {
+          remoteAccount: { email: 'user@example.com', tokenMtimeMs: nowMs - 60000 },
           requests: [
             {
               id: 'req-nas-1',
@@ -788,6 +789,293 @@ test('resolveSyncDir, peer sanitization/caps, future timestamp guard, compaction
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('multi-account SSH sync attributes verified remoteAccount requests while keeping pre-token history unattributed and isolating remote account switches', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-ssh-multi-'));
+  try {
+    const dataDir = join(root, 'plugin-data');
+    const appDataDir = join(root, 'app-data');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(appDataDir, { recursive: true });
+
+    const now = Date.now();
+    const tokenMtimeMs = now - 2 * 86_400_000;
+    const preTokenMs = tokenMtimeMs - 86_400_000;
+    const postTokenMs = now - 60_000;
+
+    const settings = createSettingsStore(dataDir);
+    settings.set({
+      multiAccount: true,
+      syncEnabled: true,
+      syncSshHosts: 'myserver',
+      syncDeviceName: 'Local-Desktop'
+    });
+    const quota = createQuotaTracker(dataDir);
+    quota.recordAccount('acct-a@example.com', now - 10 * 86_400_000, { knownAccountCount: 2 });
+    quota.recordAccount('acct-b@example.com', now - 5 * 86_400_000, { knownAccountCount: 2 });
+
+    let remoteAccount = {
+      email: 'acct-a@example.com',
+      tokenMtimeMs,
+      refreshHash: 'aaaaaaaaaaaa',
+      source: 'standalone-oauth-file'
+    };
+    let remoteTimeline = [{ email: 'acct-a@example.com', sinceMs: tokenMtimeMs, refreshHash: 'aaaaaaaaaaaa' }];
+    let remoteRequests = [
+      {
+        id: 'ssh-pre-token',
+        conversationId: 'conv-old',
+        timestampMs: preTokenMs,
+        model: 'Gemini 4 Hydrogen (Low)',
+        inputTokens: 1000,
+        cacheReadTokens: 0,
+        outputTokens: 50,
+        status: 'success'
+      },
+      {
+        id: 'ssh-post-token',
+        conversationId: 'conv-new',
+        timestampMs: postTokenMs,
+        model: 'Gemini 4 Hydrogen (Low)',
+        inputTokens: 13800,
+        cacheReadTokens: 0,
+        outputTokens: 42,
+        status: 'success'
+      }
+    ];
+
+    const remoteBridge = {
+      async dashboard(host) {
+        assert.equal(host, 'myserver');
+        return {
+          requests: remoteRequests,
+          remoteAccount,
+          remoteAccountTimeline: remoteTimeline
+        };
+      }
+    };
+
+    const coordinator = createUsageSyncCoordinator({
+      dataDir,
+      appDataDirGetter: () => appDataDir,
+      settingsGetter: () => settings.get(),
+      quotaTracker: quota,
+      remoteBridge,
+      env: {},
+      home: root
+    });
+
+    // Even though local is in multi-account mode (activeEmail = acct-b, knownAccountCount = 2),
+    // verified remoteAccount (acct-a) attributes post-token requests accurately and keeps pre-token unattributed.
+    const res1 = await coordinator.syncNow({
+      activeEmail: 'acct-b@example.com',
+      forceSsh: true,
+      forceDashboard: true,
+      multiAccount: true,
+      knownAccountCount: 2
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.sshCollected[0]?.accountEmail, 'acct-a@example.com');
+
+    const merged1 = coordinator.mergedDashboard({
+      maxAgeMs: 5000,
+      activeEmail: 'acct-b@example.com',
+      multiAccount: true,
+      knownAccountCount: 2
+    });
+    assert.equal(merged1.requests.find(r => r.id === 'ssh-pre-token')?.accountEmail, '');
+    assert.equal(merged1.requests.find(r => r.id === 'ssh-post-token')?.accountEmail, 'acct-a@example.com');
+
+    await coordinator.syncNow({ activeEmail: 'acct-b@example.com', forceSsh: true, knownAccountCount: 1 });
+    const singleAccount = coordinator.mergedDashboard({ activeEmail: 'acct-b@example.com', knownAccountCount: 1 });
+    assert.equal(singleAccount.requests.find(r => r.id === 'ssh-pre-token')?.accountEmail, '');
+    assert.equal(singleAccount.requests.find(r => r.id === 'ssh-post-token')?.accountEmail, 'acct-a@example.com');
+    const preToken = singleAccount.requests.find(r => r.id === 'ssh-pre-token');
+    assert.equal(preToken.isSshPeer, true);
+    const groups = [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.8, resetTimeMs: now + 60_000 }] }];
+    const rates = [{ model: 'gemini-4-hydrogen', input: 1, output: 2, cache: 0 }];
+    // Both a single-account timeline and an isolated multi-account timeline must exclude this row.
+    for (const tracker of [createQuotaTracker(join(root, 'single')), quota]) {
+      const result = tracker.observe(groups, [preToken], rates, now, 'acct-b@example.com');
+      assert.equal(result.estimates[0].observedRequests, 0);
+      const verified = tracker.observe(groups, [{ ...preToken, accountEmail: 'acct-b@example.com' }], rates, now, 'acct-b@example.com');
+      assert.equal(verified.estimates[0].observedRequests, 1);
+    }
+
+    // resolveAccountEmail option isolates remote requests accurately even on a fresh tracker
+    const sshTracker = createQuotaTracker(join(root, 'ssh-quota-isolated'));
+    const resolvedObs = sshTracker.observe(
+      groups,
+      [
+        { id: 'r-match', model: 'Gemini 4 Hydrogen (Low)', timestampMs: now - 5000, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 100 },
+        { id: 'r-other', model: 'Gemini 4 Hydrogen (Low)', timestampMs: now - 4000, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 100 },
+        { id: 'r-unattr', model: 'Gemini 4 Hydrogen (Low)', timestampMs: now - 3000, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 100 }
+      ],
+      rates,
+      now,
+      'acct-a@example.com',
+      {
+        resolveAccountEmail: req => (req.id === 'r-match' ? 'acct-a@example.com' : req.id === 'r-other' ? 'acct-b@example.com' : '')
+      }
+    );
+    assert.equal(resolvedObs.estimates[0].observedRequests, 1);
+
+    // Now the remote host switches to acct-b and sends a new request
+    const switchMs = now - 5_000;
+    remoteAccount = {
+      email: 'acct-b@example.com',
+      tokenMtimeMs: switchMs,
+      refreshHash: 'bbbbbbbbbbbb',
+      source: 'standalone-oauth-file'
+    };
+    remoteTimeline = [
+      { email: 'acct-a@example.com', sinceMs: tokenMtimeMs, refreshHash: 'aaaaaaaaaaaa' },
+      { email: 'acct-b@example.com', sinceMs: switchMs, refreshHash: 'bbbbbbbbbbbb' }
+    ];
+    remoteRequests = [
+      ...remoteRequests,
+      {
+        id: 'ssh-after-switch',
+        conversationId: 'conv-switch',
+        timestampMs: switchMs + 2000,
+        model: 'Gemini 4 Hydrogen (Low)',
+        inputTokens: 2000,
+        cacheReadTokens: 0,
+        outputTokens: 60,
+        status: 'success'
+      }
+    ];
+
+    await coordinator.syncNow({
+      activeEmail: 'acct-b@example.com',
+      forceSsh: true,
+      forceDashboard: true,
+      multiAccount: true,
+      knownAccountCount: 2
+    });
+    const merged2 = coordinator.mergedDashboard({
+      maxAgeMs: 5000,
+      activeEmail: 'acct-b@example.com',
+      multiAccount: true,
+      knownAccountCount: 2
+    });
+    assert.equal(merged2.requests.find(r => r.id === 'ssh-pre-token')?.accountEmail, '');
+    assert.equal(merged2.requests.find(r => r.id === 'ssh-post-token')?.accountEmail, 'acct-a@example.com');
+    assert.equal(merged2.requests.find(r => r.id === 'ssh-after-switch')?.accountEmail, 'acct-b@example.com');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('usage sync preserves and clamps projectName/projectPath and strictly clears both in privacyMode', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sync-proj-meta-'));
+  try {
+    const now = Date.now();
+    const longName = `  ${'p'.repeat(160)}\u0007\n  `;
+    const longPath = `  /work/team/${'x'.repeat(300)}\u0000\t  `;
+    const sample = [
+      {
+        id: 'req-proj-1',
+        conversationId: 'conv-proj-1',
+        projectName: 'demo-repo',
+        projectPath: '/work/org/demo-repo',
+        timestampMs: now - 2000,
+        model: 'Gemini 4 Neon (High)',
+        inputTokens: 500,
+        cacheReadTokens: 100,
+        outputTokens: 50,
+        status: 'success'
+      },
+      {
+        id: 'req-proj-2',
+        conversationId: 'conv-proj-2',
+        projectName: longName,
+        projectPath: longPath,
+        timestampMs: now - 1000,
+        model: 'Gemini 4 Neon (High)',
+        inputTokens: 200,
+        cacheReadTokens: 0,
+        outputTokens: 20,
+        status: 'success'
+      }
+    ];
+
+    // 1. Standard mode preserves and clamps projectName (<= 128) and projectPath (<= 260) without control chars
+    const preparedNormal = preparePeerRequests(sample, {
+      deviceId: 'dev-proj-norm',
+      deviceName: 'Dev-Box',
+      privacyMode: false,
+      now
+    });
+    const r1 = preparedNormal.find(r => r.id === 'req-proj-1');
+    const r2 = preparedNormal.find(r => r.id === 'req-proj-2');
+    assert.equal(r1.projectName, 'demo-repo');
+    assert.equal(r1.projectPath, '/work/org/demo-repo');
+    assert.equal(r2.projectName.length <= 128, true);
+    assert.equal(r2.projectPath.length <= 260, true);
+    assert.equal(/[\u0000-\u001f\u007f]/.test(r2.projectName), false);
+    assert.equal(/[\u0000-\u001f\u007f]/.test(r2.projectPath), false);
+
+    // Round-trip through snapshot write/read preserves projectName & projectPath
+    const normalSnap = buildPeerSnapshot({
+      deviceId: 'dev-proj-norm',
+      deviceName: 'Dev-Box',
+      privacyMode: false,
+      requests: preparedNormal,
+      now
+    });
+    writePeerSnapshot(dir, 'device-dev-proj-norm.json', normalSnap);
+    const readNormal = readPeerSnapshots([dir], { now });
+    const rr1 = readNormal.requests.find(r => r.id === 'req-proj-1');
+    assert.equal(rr1.projectName, 'demo-repo');
+    assert.equal(rr1.projectPath, '/work/org/demo-repo');
+
+    // sanitizePeerRequest also clamps to 128 / 260 and strips control chars
+    const sanitized = sanitizePeerRequest(sample[1], { deviceId: 'dev-san-1', deviceName: 'San', now });
+    assert.equal(sanitized.projectName.length <= 128, true);
+    assert.equal(sanitized.projectPath.length <= 260, true);
+    assert.equal(/[\u0000-\u001f\u007f]/.test(sanitized.projectName + sanitized.projectPath), false);
+
+    // 2. Privacy mode strictly clears BOTH projectName and projectPath to '' and leaks zero local paths
+    const preparedPrivate = preparePeerRequests(sample, {
+      deviceId: 'dev-proj-priv',
+      deviceName: 'Work-Box',
+      privacyMode: true,
+      now
+    });
+    for (const item of preparedPrivate) {
+      assert.equal(item.projectName, '');
+      assert.equal(item.projectPath, '');
+    }
+    const privSnap = buildPeerSnapshot({
+      deviceId: 'dev-proj-priv',
+      deviceName: 'Work-Box',
+      privacyMode: true,
+      requests: preparedPrivate,
+      now
+    });
+    const privJson = JSON.stringify(privSnap);
+    assert.equal(privJson.includes('demo-repo'), false);
+    assert.equal(privJson.includes('/work/org'), false);
+    assert.equal(privJson.includes('/work/team'), false);
+
+    // Defense-in-depth: even if a peer snapshot file marked privacyMode: true contained project fields, sanitize/read clears them
+    const leakySnap = buildPeerSnapshot({
+      deviceId: 'dev-proj-leaky',
+      deviceName: 'Leaky-Peer',
+      privacyMode: true,
+      requests: [{ ...preparedPrivate[0], projectName: 'secret-proj', projectPath: '/private/corp/secret-proj' }],
+      now
+    });
+    writePeerSnapshot(dir, 'device-dev-proj-leaky.json', leakySnap);
+    const readAll = readPeerSnapshots([dir], { now });
+    const leakyRead = readAll.requests.find(r => r.deviceId === 'dev-proj-leaky');
+    assert.equal(leakyRead.projectName, '');
+    assert.equal(leakyRead.projectPath, '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

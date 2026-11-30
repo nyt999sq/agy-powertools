@@ -255,6 +255,31 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 
 ## Changelog
 
+### v2.19.0
+
+**Features**
+- `overview` Add a project/workspace usage donut chart and 28-slot activity heatmap list with Token, Requests, and Cost metrics (PR #167, thanks `@hankexu`)
+- `ssh` Support remote multi-account encrypted backup, switching with reconnect, and per-request usage attribution in Linux SSH windows (#170 / PR #171, thanks `@qimengdunjia`)
+- `sidebar` Add optional unread chat retention, resizable list height, and hover reply previews to the pinned running monitor group (#165 / PR #172, thanks `@FlowerOfFire`, `@openai0229`)
+- `translate` Add opt-in auto-translation for newly created conversation titles via native local rename without overwriting existing or user-edited titles (PR #175, thanks `@everlst`)
+- `auto-allow` Add opt-in auto-approval for permission prompts with configurable scope and Turbo-only restriction (PR #166, thanks `@shusfun`)
+- `windows` Add a one-step Windows Desktop direct-launch shortcut in No-TUN proxy settings to apply proxy and debug flags on cold start without relaunching (#168, thanks `@wuyi-levard`)
+- `ui` Refine narrow-window layouts, directional tab content transitions, unified popover exit motion, and sticky filter bars (PR #162, thanks `@ChouChiu`)
+
+**Bug Fixes**
+- `subagent` Align the docked subagent pane to native styling with a minimal title-only header and centered 680px column, and remove the redundant top-bar Subagents tab
+- `subagent` Fix subagent context window telemetry by reading live Codex rollout `last_token_usage` and `model_context_window` and summing separated Anthropic cache tokens
+- `subagent` Prevent long-running external subagents from aborting at the 3-minute MCP limit via decoupled background execution, `waitOnly` resumption, and an inactivity watchdog
+- `quota` Fix low quota estimates on newly logged-in already-spent accounts by persisting remote-gap flags past 16 checkpoints, relaxing first-sample gap detection, and prioritizing verified local incremental segments
+- `accounts` Prevent sidebar account popover rows from squashing and overlapping when more than 3 accounts are saved (#173, thanks `@onekuta`)
+- `tooltip` Ensure turn footer hover tooltips always close when leaving the target or window (#169, thanks `@Hibioru421`)
+- `motion` Play explicitly enabled composer and sidebar beam animations even when OS reduced-motion is active (#174, thanks `@YttriumWillow`)
+- `windows` Auto-patch installed `sidecar.json` to a local ASCII `node.exe` when non-ASCII usernames break Antigravity's `agy-node.cmd` (#138, thanks `@xyjddd`)
+
+**Performance**
+- `motion` Pause composer working beam and 3D progress orb rendering while the window is hidden or unfocused (PR #162)
+- `sidebar` Scope hover preview observation narrowly instead of observing the full `document.body` subtree
+
 ### v2.18.0
 - **Subagents (Powertools) (Beta, off by default)**: Delegates local repository read/write, test, and review tasks via official MCP (`agy-powertools_external`) and a progressive Skill to local OpenAI Codex (auto-detecting standalone `codex` CLI and Windows Store / macOS `Codex Desktop` binaries with exact-case dynamic model discovery and per-model reasoning effort) or 4-protocol custom providers, with zero `PreInvocation` hook overhead.
 - **Native docked side pane, tabs, and full-screen workspace**: Adds a compact 32px `Subagents (Powertools)` section in Overview with context rings and exact model pills; clicking opens a docked pane integrated with the native aux-pane tab bar or expands to a full-screen workspace reusing native Markdown, collapsibles, and user bubbles for thinking, tool calls, `+X -Y` file diffs, context/speed popovers, follow-up messaging, and copyable Codex terminal resume commands.

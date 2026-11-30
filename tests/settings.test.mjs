@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
+  AUTO_ALLOW_SCOPES,
   COMPOSER_HALO_TONES,
   COMPOSER_INDICATOR_TONES,
   createSettingsStore,
@@ -163,19 +164,21 @@ test('settings persist, merge safely, and reject unknown options without changin
     assert.equal(store.get().sidebarRunningBeamSpeed, 100);
     assert.equal(store.get().sidebarHideNativeSpinner, true);
     assert.equal(store.get().sidebarRunningGroup, false);
-    store.set({ sidebarRunningBeam: true, sidebarRunningBeamPalette: 'neon', sidebarRunningBeamStyle: 'pulse-inner', sidebarRunningBeamSpeed: 150, sidebarHideNativeSpinner: false, sidebarRunningGroup: true });
+    assert.equal(store.get().sidebarRunningGroupKeepUnread, false);
+    store.set({ sidebarRunningBeam: true, sidebarRunningBeamPalette: 'neon', sidebarRunningBeamStyle: 'pulse-inner', sidebarRunningBeamSpeed: 150, sidebarHideNativeSpinner: false, sidebarRunningGroup: true, sidebarRunningGroupKeepUnread: true });
     assert.equal(store.get().sidebarRunningBeam, true);
     assert.equal(store.get().sidebarRunningBeamPalette, 'neon');
     assert.equal(store.get().sidebarRunningBeamStyle, 'pulse-inner');
     assert.equal(store.get().sidebarRunningBeamSpeed, 150);
     assert.equal(store.get().sidebarHideNativeSpinner, false);
     assert.equal(store.get().sidebarRunningGroup, true);
+    assert.equal(store.get().sidebarRunningGroupKeepUnread, true);
     store.set({ sidebarRunningBeamStyle: 'pulse-outside', sidebarRunningBeamSpeed: 25 });
     assert.equal(store.get().sidebarRunningBeamStyle, 'pulse-outside');
     assert.equal(store.get().sidebarRunningBeamSpeed, 25);
     store.set({ sidebarRunningBeamSpeed: 200 });
     assert.equal(store.get().sidebarRunningBeamSpeed, 200);
-    store.set({ sidebarRunningBeam: false, sidebarRunningBeamPalette: 'sync', sidebarRunningBeamStyle: 'sweep', sidebarRunningBeamSpeed: 100, sidebarHideNativeSpinner: true, sidebarRunningGroup: false });
+    store.set({ sidebarRunningBeam: false, sidebarRunningBeamPalette: 'sync', sidebarRunningBeamStyle: 'sweep', sidebarRunningBeamSpeed: 100, sidebarHideNativeSpinner: true, sidebarRunningGroup: false, sidebarRunningGroupKeepUnread: false });
     assert.equal(DEFAULT_SETTINGS.overviewRange, 'weeklyQuota');
     assert.equal(store.get().overviewRange, 'weeklyQuota');
     store.set({ overviewRange: '24h' }); assert.equal(store.get().overviewRange, '24h');
@@ -205,7 +208,7 @@ test('settings persist, merge safely, and reject unknown options without changin
     store.set({contextLimit:256000});assert.equal(store.get().contextLimit,256000);
     store.set({contextLimit:0});assert.equal(store.get().contextLimit,0);
     const before = readFileSync(join(directory, 'settings.json'), 'utf8');
-    for (const value of [{ compact: 'false' }, { pinOverview: 'yes' }, { pinOverview: 1 }, { turnMeta: 'yes' }, { userBubbleTint: 'yes' }, { userBubblePreset: 'neon' }, { userBubbleColor: 'red' }, { userBubbleColor: '#123;color:red' }, { userBubbleStrength: 5 }, { userBubbleStrength: 105 }, { userBubbleStrength: 20.5 }, { sessionSearch: 'yes' }, { sidebarFolderDrop: 'yes' }, { sidebarFolderDropPin: 'yes' }, { composerQuotaWindow: '1d' }, { composerQuotaWindow: true }, { composerQuotaHaloWindow: '1d' }, { composerQuotaHaloTone: 'neon' }, { composerIndicatorTone: 'mono' }, { composerIndicatorCompact: 'yes' }, { composerQuota: 1 }, { composerWorkingBeamSpeed: 20 }, { composerWorkingBeamSpeed: 205 }, { composerWorkingBeamSpeed: 100.5 }, { composerWorkingBeamSpeed: '100' }, { sidebarRunningBeam: 'yes' }, { sidebarRunningBeamPalette: 'quota' }, { sidebarRunningBeamStyle: 'pulse' }, { sidebarRunningBeamStyle: 'orbit' }, { sidebarRunningBeamStyle: 123 }, { sidebarRunningBeamSpeed: 20 }, { sidebarRunningBeamSpeed: 205 }, { sidebarRunningBeamSpeed: 100.5 }, { sidebarRunningBeamSpeed: '100' }, { sidebarHideNativeSpinner: 1 }, { sidebarRunningGroup: 'on' }, { unknown: true }, { toString: false }, {language:'invalid'}, {overviewRange:'custom'}, {overviewRange:'invalid'}, {pricingMode:'batch'}, {pricingMode:true}, {tokenUnit:'metric'}, {tokenUnit:1}, {currency:'EUR'}, {currency:'cny'}, {cnyRate:7.2}, {accountViewMode:'grid'}, {accountQuotaWindow:'1h'}, {proxyUrl:'ftp://127.0.0.1:21'}, {proxyUrl:'http://127.0.0.1:7897;calc'}, {proxyBypass:'localhost"bad'}, {contextLimit:999999}, []]) assert.throws(() => store.set(value), /设置/);
+    for (const value of [{ compact: 'false' }, { pinOverview: 'yes' }, { pinOverview: 1 }, { turnMeta: 'yes' }, { userBubbleTint: 'yes' }, { userBubblePreset: 'neon' }, { userBubbleColor: 'red' }, { userBubbleColor: '#123;color:red' }, { userBubbleStrength: 5 }, { userBubbleStrength: 105 }, { userBubbleStrength: 20.5 }, { sessionSearch: 'yes' }, { sidebarFolderDrop: 'yes' }, { sidebarFolderDropPin: 'yes' }, { composerQuotaWindow: '1d' }, { composerQuotaWindow: true }, { composerQuotaHaloWindow: '1d' }, { composerQuotaHaloTone: 'neon' }, { composerIndicatorTone: 'mono' }, { composerIndicatorCompact: 'yes' }, { composerQuota: 1 }, { composerWorkingBeamSpeed: 20 }, { composerWorkingBeamSpeed: 205 }, { composerWorkingBeamSpeed: 100.5 }, { composerWorkingBeamSpeed: '100' }, { sidebarRunningBeam: 'yes' }, { sidebarRunningBeamPalette: 'quota' }, { sidebarRunningBeamStyle: 'pulse' }, { sidebarRunningBeamStyle: 'orbit' }, { sidebarRunningBeamStyle: 123 }, { sidebarRunningBeamSpeed: 20 }, { sidebarRunningBeamSpeed: 205 }, { sidebarRunningBeamSpeed: 100.5 }, { sidebarRunningBeamSpeed: '100' }, { sidebarHideNativeSpinner: 1 }, { sidebarRunningGroup: 'on' }, { sidebarRunningGroupKeepUnread: 'on' }, { unknown: true }, { toString: false }, {language:'invalid'}, {overviewRange:'custom'}, {overviewRange:'invalid'}, {pricingMode:'batch'}, {pricingMode:true}, {tokenUnit:'metric'}, {tokenUnit:1}, {currency:'EUR'}, {currency:'cny'}, {cnyRate:7.2}, {accountViewMode:'grid'}, {accountQuotaWindow:'1h'}, {proxyUrl:'ftp://127.0.0.1:21'}, {proxyUrl:'http://127.0.0.1:7897;calc'}, {proxyBypass:'localhost"bad'}, {contextLimit:999999}, []]) assert.throws(() => store.set(value), /设置/);
     assert.equal(readFileSync(join(directory, 'settings.json'), 'utf8'), before);
     store.set(DEFAULT_SETTINGS); assert.deepEqual(store.get(), DEFAULT_SETTINGS);
     store.set({ compact: false, language: DEFAULT_SETTINGS.language === 'en' ? 'zh-CN' : 'en' });
@@ -1156,6 +1159,186 @@ test('Composer prompt enhancement settings default safely, validate strictly, an
     assert.deepEqual(
       imported.skippedKeys.sort(),
       ['betaAiEnhanceModel', 'betaPromptEnhance', 'betaPromptEnhanceGlobalRules']
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sidebarRunningGroupKeepUnread defaults off, validates booleans, and stays portable across export/import', () => {
+  assert.equal(DEFAULT_SETTINGS.sidebarRunningGroupKeepUnread, false);
+  assert.equal(NON_PORTABLE_SETTING_KEYS.has('sidebarRunningGroupKeepUnread'), false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-settings-keep-unread-'));
+  try {
+    const store = createSettingsStore(dir);
+    assert.equal(store.get().sidebarRunningGroupKeepUnread, false);
+    assert.equal(store.set({ sidebarRunningGroupKeepUnread: true }).sidebarRunningGroupKeepUnread, true);
+    assert.equal(createSettingsStore(dir).get().sidebarRunningGroupKeepUnread, true);
+
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { sidebarRunningGroupKeepUnread: 'on' },
+      { sidebarRunningGroupKeepUnread: 1 },
+      { sidebarRunningGroupKeepUnread: null }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/, `expected throw for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.18.0' });
+    assert.equal(exported.settings.sidebarRunningGroupKeepUnread, true);
+
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { sidebarRunningGroupKeepUnread: true }
+    });
+    assert.deepEqual(imported.patch, { sidebarRunningGroupKeepUnread: true });
+    assert.deepEqual(imported.skippedKeys, []);
+
+    const importedBad = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { sidebarRunningGroupKeepUnread: 'yes', compact: false }
+    });
+    assert.deepEqual(importedBad.patch, { compact: false });
+    assert.deepEqual(importedBad.skippedKeys, ['sidebarRunningGroupKeepUnread']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('betaSidebarTitleTranslate defaults off, validates booleans, and stays non-portable on export/import', () => {
+  assert.equal(DEFAULT_SETTINGS.betaSidebarTitleTranslate, false);
+  assert.equal(NON_PORTABLE_SETTING_KEYS.has('betaSidebarTitleTranslate'), true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-settings-title-translate-'));
+  try {
+    const store = createSettingsStore(dir);
+    assert.equal(store.get().betaSidebarTitleTranslate, false);
+    assert.equal(store.set({ betaSidebarTitleTranslate: true }).betaSidebarTitleTranslate, true);
+    assert.equal(createSettingsStore(dir).get().betaSidebarTitleTranslate, true);
+
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { betaSidebarTitleTranslate: 'yes' },
+      { betaSidebarTitleTranslate: 1 },
+      { betaSidebarTitleTranslate: null }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/, `expected throw for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.18.0' });
+    assert.equal(Object.hasOwn(exported.settings, 'betaSidebarTitleTranslate'), false);
+
+    const sanitized = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { compact: false, betaSidebarTitleTranslate: true }
+    });
+    assert.deepEqual(sanitized.patch, { compact: false });
+    assert.equal(Object.hasOwn(sanitized.patch, 'betaSidebarTitleTranslate'), false);
+    assert.deepEqual(sanitized.skippedKeys, ['betaSidebarTitleTranslate']);
+
+    assert.throws(
+      () => sanitizeImportedSettings({
+        format: SETTINGS_EXPORT_FORMAT,
+        schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+        settings: { betaSidebarTitleTranslate: true }
+      }),
+      err => err instanceof Error && err.code === 'no-applicable-settings'
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('autoAllow settings validate cleanly and keep autoAllow strictly non-portable on export/import', () => {
+  assert.deepEqual([...AUTO_ALLOW_SCOPES], ['once', 'session']);
+  assert.equal(Object.isFrozen(AUTO_ALLOW_SCOPES), true);
+  assert.equal(DEFAULT_SETTINGS.autoAllow, false);
+  assert.equal(DEFAULT_SETTINGS.autoAllowScope, 'once');
+  assert.equal(DEFAULT_SETTINGS.autoAllowTurboOnly, true);
+  assert.equal(NON_PORTABLE_SETTING_KEYS.has('autoAllow'), true);
+  assert.equal(NON_PORTABLE_SETTING_KEYS.has('autoAllowScope'), false);
+  assert.equal(NON_PORTABLE_SETTING_KEYS.has('autoAllowTurboOnly'), false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-settings-autoallow-'));
+  try {
+    const store = createSettingsStore(dir);
+    assert.equal(store.get().autoAllow, false);
+    assert.equal(store.get().autoAllowScope, 'once');
+    assert.equal(store.get().autoAllowTurboOnly, true);
+
+    store.set({ autoAllow: true, autoAllowScope: 'session', autoAllowTurboOnly: false });
+    const saved = createSettingsStore(dir).get();
+    assert.equal(saved.autoAllow, true);
+    assert.equal(saved.autoAllowScope, 'session');
+    assert.equal(saved.autoAllowTurboOnly, false);
+
+    store.set({ autoAllowScope: 'once', autoAllowTurboOnly: true });
+    assert.equal(store.get().autoAllowScope, 'once');
+    assert.equal(store.get().autoAllowTurboOnly, true);
+    store.set({ autoAllowScope: 'session', autoAllowTurboOnly: false });
+
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { autoAllow: 'yes' },
+      { autoAllow: 1 },
+      { autoAllowTurboOnly: 1 },
+      { autoAllowTurboOnly: 'false' },
+      { autoAllowScope: 'global' },
+      { autoAllowScope: 'always' },
+      { autoAllowScope: '' },
+      { autoAllowScope: 1 }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/, `expected throw for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    const exported = exportSettingsPayload({ ...saved, autoAllow: true }, { pluginVersion: '2.18.0' });
+    assert.equal(Object.hasOwn(exported.settings, 'autoAllow'), false);
+    assert.equal(exported.settings.autoAllowScope, 'session');
+    assert.equal(exported.settings.autoAllowTurboOnly, false);
+
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: {
+        autoAllow: true,
+        autoAllowScope: 'session',
+        autoAllowTurboOnly: false
+      }
+    });
+    assert.deepEqual(imported.patch, {
+      autoAllowScope: 'session',
+      autoAllowTurboOnly: false
+    });
+    assert.equal(Object.hasOwn(imported.patch, 'autoAllow'), false);
+    assert.deepEqual(imported.skippedKeys, ['autoAllow']);
+
+    const importedBad = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: {
+        autoAllow: true,
+        autoAllowScope: 'global',
+        autoAllowTurboOnly: 'no',
+        compact: false
+      }
+    });
+    assert.deepEqual(importedBad.patch, { compact: false });
+    assert.deepEqual(importedBad.skippedKeys.sort(), ['autoAllow', 'autoAllowScope', 'autoAllowTurboOnly']);
+
+    assert.throws(
+      () => sanitizeImportedSettings({
+        format: SETTINGS_EXPORT_FORMAT,
+        schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+        settings: { autoAllow: true }
+      }),
+      err => err instanceof Error && err.code === 'no-applicable-settings'
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

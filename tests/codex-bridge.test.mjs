@@ -13,9 +13,11 @@ import {
   CODEX_BINARY_CACHE_TTL_MS,
   CODEX_MODELS_CACHE_TTL_MS,
   detectCodexBinary,
+  inferContextWindowLimit,
   listCodexModels,
   normalizeCodexModelEntry,
   readCodexConfigDefaults,
+  readCodexRolloutContext,
   runCodexExec
 } from '../lib/codex-bridge.mjs';
 
@@ -769,6 +771,368 @@ test('runCodexExec streams JSONL events for new and resume runs, preserves exact
         ], 0)
       }),
       err => err.code === 'codex-exec-failed' && /Authentication failed/.test(err.message)
+    );
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('runCodexExec resume uses rollout delta when turn.completed usage is thread cumulative', async () => {
+  const tmp = makeTempDir('agy-codex-rollout-delta-');
+  try {
+    const home = join(tmp.dir, 'home');
+    const sessionsDir = join(home, '.codex', 'sessions', '2026', '11', '30');
+    mkdirSync(sessionsDir, { recursive: true });
+    const threadId = 'thr_resume_delta';
+    const rolloutPath = join(sessionsDir, `rollout-${threadId}.jsonl`);
+    const tokenEvent = usage => JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: usage,
+          total_token_usage: usage,
+          model_context_window: 10000
+        }
+      }
+    });
+    writeFileSync(rolloutPath, `${tokenEvent({ input_tokens: 1000, cached_input_tokens: 100, output_tokens: 100, total_tokens: 1100 })}\n`, 'utf8');
+
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.exitCode = null;
+    child.killed = false;
+    child.kill = () => { child.killed = true; };
+    child.stdin.end = (_data, _enc, cb) => {
+      writeFileSync(rolloutPath, `${tokenEvent({ input_tokens: 1500, cached_input_tokens: 150, output_tokens: 250, total_tokens: 1750 })}\n`, 'utf8');
+      setImmediate(() => {
+        if (typeof cb === 'function') cb(null);
+        child.stdout.end([
+          { type: 'thread.started', thread_id: threadId },
+          { type: 'agent_message', text: 'Resumed turn complete.' },
+          { type: 'turn.completed', usage: { input_tokens: 1500, cached_input_tokens: 150, output_tokens: 250, total_tokens: 1750 } }
+        ].map(event => JSON.stringify(event)).join('\n') + '\n');
+        child.exitCode = 0;
+        child.emit('close', 0);
+      });
+    };
+
+    let nowCalls = 0;
+    const result = await runCodexExec({
+      binPath: join(tmp.dir, 'codex'),
+      prompt: 'Continue the task',
+      cwd: tmp.dir,
+      sessionId: threadId,
+      home,
+      codexHome: join(home, '.codex'),
+      spawnFn: () => child,
+      now: () => {
+        nowCalls += 1;
+        return nowCalls === 1 ? 0 : 1000;
+      }
+    });
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.usage, {
+      inputTokens: 500,
+      cachedInputTokens: 50,
+      outputTokens: 150,
+      totalTokens: 650
+    });
+    assert.equal(result.speedTps, 150);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('inferContextWindowLimit resolves prefixed and case-varied model slugs consistently', () => {
+  assert.equal(inferContextWindowLimit('cpa/GPT-6.2-Astra'), 258_400);
+  assert.equal(inferContextWindowLimit('cpa/gpt-6.2-astra'), 258_400);
+  assert.equal(inferContextWindowLimit('CPA/GPT-6.2-ASTRA'), 258_400);
+  assert.equal(inferContextWindowLimit('openai/GPT-5.4'), 258_400);
+  assert.equal(inferContextWindowLimit('cpa/gpt_5_codex'), 258_400);
+  assert.equal(inferContextWindowLimit('codex::cpa/GPT-6.2-Astra'), 258_400);
+  assert.equal(inferContextWindowLimit('gemini-relay::cpa/GPT-6.2-Astra'), 258_400);
+  assert.equal(inferContextWindowLimit('cpa/o3-mini'), 258_400);
+  assert.equal(inferContextWindowLimit('cpa/o4-mini'), 258_400);
+  assert.equal(inferContextWindowLimit('cpa/GPT-4.1'), 1_000_000);
+  assert.equal(inferContextWindowLimit('google/Gemini-2.5-Pro'), 1_000_000);
+  assert.equal(inferContextWindowLimit('anthropic/Claude-Sonnet-4'), 200_000);
+});
+
+test('readCodexRolloutContext scans reverse-chronological sessions, skips null info, handles >256KB tails, and computes exact single-step metrics', () => {
+  const tmp = makeTempDir('agy-codex-rollout-');
+  try {
+    const codexHome = join(tmp.dir, '.codex');
+    const oldDay = join(codexHome, 'sessions', '2026', '11', '28');
+    const newDay = join(codexHome, 'sessions', '2026', '11', '29');
+    mkdirSync(oldDay, { recursive: true });
+    mkdirSync(newDay, { recursive: true });
+
+    const threadId = '019a1234-5678-7abc-def0-123456789abc';
+    const rolloutFile = join(newDay, `rollout-2026-11-29T17-04-00-${threadId}.jsonl`);
+    const fillerLine = JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'message', text: 'x'.repeat(2048) }
+    });
+    // Build >300KB prefix so tail slicing (>256KB) is exercised
+    const lines = [];
+    for (let i = 0; i < 160; i++) lines.push(fillerLine);
+    lines.push(JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 60000, cached_input_tokens: 45000, output_tokens: 200, total_tokens: 60200 },
+          last_token_usage: { input_tokens: 60000, cached_input_tokens: 45000, output_tokens: 200, total_tokens: 60200 },
+          model_context_window: 258400
+        }
+      }
+    }));
+    lines.push(JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 1103465, cached_input_tokens: 799744, output_tokens: 1679, total_tokens: 1105144 },
+          last_token_usage: { input_tokens: 149663, cached_input_tokens: 141056, output_tokens: 527, reasoning_output_tokens: 28, total_tokens: 150190 },
+          model_context_window: 258400
+        }
+      }
+    }));
+    // Trailing rate-limit-only token_count (info: null) and prose mentioning token_count must be ignored
+    lines.push(JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null, rate_limits: {} } }));
+    lines.push(JSON.stringify({ type: 'response_item', payload: { type: 'message', text: 'Inspect token_count and model_context_window fields.' } }));
+    writeFileSync(rolloutFile, lines.join('\n') + '\n', 'utf8');
+
+    // Invalid thread IDs and missing threads return null safely
+    assert.equal(readCodexRolloutContext({ threadId: '../escape', codexHome }), null);
+    assert.equal(readCodexRolloutContext({ threadId: 'thr_missing_999', codexHome }), null);
+
+    const parsed = readCodexRolloutContext({ threadId, home: tmp.dir });
+    assert.ok(parsed);
+    assert.equal(parsed.path, rolloutFile);
+    assert.equal(parsed.usedTokens, 149663);
+    assert.equal(parsed.cachedTokens, 141056);
+    assert.equal(parsed.newInputTokens, 8607);
+    assert.equal(parsed.maxTokens, 258400);
+    assert.equal(parsed.usedPercent, 57.9);
+    assert.equal(parsed.cacheHitPercent, 94.2);
+    assert.deepEqual(parsed.totalUsage, {
+      inputTokens: 1103465,
+      cachedInputTokens: 799744,
+      outputTokens: 1679,
+      totalTokens: 1105144
+    });
+
+    // cachedPath fast path works without scanning
+    const viaCached = readCodexRolloutContext({ threadId, codexHome: join(tmp.dir, 'nonexistent'), cachedPath: rolloutFile });
+    assert.equal(viaCached.usedTokens, 149663);
+    assert.equal(viaCached.maxTokens, 258400);
+
+    // Wide tail fallback: >256KB tool output after the last token_count event still resolves cleanly
+    const wideThreadId = 'thr_wide_tail_001';
+    const wideFile = join(newDay, `rollout-2026-11-29T17-05-00-${wideThreadId}.jsonl`);
+    const wideLines = [
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 210000, cached_input_tokens: 180000, output_tokens: 400, total_tokens: 210400 },
+            last_token_usage: { input_tokens: 92000, cached_input_tokens: 82800, output_tokens: 120, total_tokens: 92120 },
+            model_context_window: 258400
+          }
+        }
+      })
+    ];
+    for (let i = 0; i < 150; i++) wideLines.push(fillerLine);
+    writeFileSync(wideFile, wideLines.join('\n') + '\n', 'utf8');
+
+    const wideParsed = readCodexRolloutContext({ threadId: wideThreadId, codexHome });
+    assert.ok(wideParsed);
+    assert.equal(wideParsed.usedTokens, 92000);
+    assert.equal(wideParsed.cachedTokens, 82800);
+    assert.equal(wideParsed.newInputTokens, 9200);
+    assert.equal(wideParsed.maxTokens, 258400);
+    assert.equal(wideParsed.cacheHitPercent, 90);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('runCodexExec reads live rollout token_count across multi-step execution and separates single-step contextWindow from cumulative usage', async () => {
+  const tmp = makeTempDir('agy-codex-live-rollout-');
+  try {
+    const ws = join(tmp.dir, 'workspace');
+    const codexHome = join(tmp.dir, '.codex');
+    const sessionDayDir = join(codexHome, 'sessions', '2026', '11', '29');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(sessionDayDir, { recursive: true });
+
+    const threadId = 'thr_multistep_258k';
+    const rolloutFile = join(sessionDayDir, `rollout-2026-11-29T17-10-00-${threadId}.jsonl`);
+    const mockCodex = join(tmp.dir, 'mock-codex-rollout.mjs');
+    writeFileSync(mockCodex, `
+      import { appendFileSync, writeFileSync } from 'node:fs';
+      const rolloutFile = ${JSON.stringify(rolloutFile)};
+      const threadId = ${JSON.stringify(threadId)};
+      const emit = obj => process.stdout.write(JSON.stringify(obj) + '\\n');
+      process.stdin.resume();
+      process.stdin.on('end', () => {
+        emit({ type: 'thread.started', thread_id: threadId });
+        // Even if stdout reports 500000, rollout's real model_context_window (258400) must win
+        emit({ type: 'task_started', model_context_window: 500000 });
+
+        // Step 1 writes first token_count to rollout JSONL before step 1 item.completed
+        writeFileSync(rolloutFile, JSON.stringify({
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { input_tokens: 78000, cached_input_tokens: 62400, output_tokens: 300, total_tokens: 78300 },
+              last_token_usage: { input_tokens: 78000, cached_input_tokens: 62400, output_tokens: 300, total_tokens: 78300 },
+              model_context_window: 258400
+            }
+          }
+        }) + '\\n', 'utf8');
+        emit({ type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: 'ls', exit_code: 0, aggregated_output: 'a.mjs\\n', duration_ms: 15 } });
+
+        // Step 2 appends final token_count (cumulative 1,103,465 vs last step 149,663)
+        setTimeout(() => {
+          appendFileSync(rolloutFile, JSON.stringify({
+            type: 'event_msg',
+            payload: {
+              type: 'token_count',
+              info: {
+                total_token_usage: { input_tokens: 1103465, cached_input_tokens: 799744, output_tokens: 1679, total_tokens: 1105144 },
+                last_token_usage: { input_tokens: 149663, cached_input_tokens: 141056, output_tokens: 527, reasoning_output_tokens: 28, total_tokens: 150190 },
+                model_context_window: 258400
+              }
+            }
+          }) + '\\n', 'utf8');
+          emit({ type: 'item.completed', item: { id: 'a1', type: 'agent_message', text: 'Multi-step rollout complete.' } });
+          emit({ type: 'turn.completed', usage: { input_tokens: 1103465, cached_input_tokens: 799744, output_tokens: 1679 } });
+          process.exit(0);
+        }, 30);
+      });
+    `, 'utf8');
+
+    const fakeBin = join(tmp.dir, 'codex-rollout-bin');
+    const liveUpdates = [];
+    const res = await runCodexExec({
+      binPath: fakeBin,
+      fromPath: true,
+      prompt: 'Analyze workspace across multiple steps',
+      cwd: ws,
+      permission: 'read-only',
+      model: 'cpa/GPT-6.2-Astra',
+      home: tmp.dir,
+      env: { ...process.env, CODEX_HOME: codexHome },
+      spawnFn: makeFakeSpawnForNodeScript(mockCodex, fakeBin),
+      onStepUpdate: snap => {
+        liveUpdates.push(structuredClone(snap));
+      }
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.threadId, threadId);
+    assert.equal(res.text, 'Multi-step rollout complete.');
+    // Cumulative totals preserved in usage
+    assert.equal(res.usage.inputTokens, 1103465);
+    assert.equal(res.usage.cachedInputTokens, 799744);
+    assert.equal(res.usage.outputTokens, 1679);
+    // Single-step context window and real model_context_window from rollout
+    assert.equal(res.contextWindow, 258400);
+    assert.equal(res.lastInputTokens, 149663);
+    assert.equal(res.lastCachedTokens, 141056);
+    assert.deepEqual(res.codexContextWindow, {
+      usedTokens: 149663,
+      cachedTokens: 141056,
+      newInputTokens: 8607,
+      maxTokens: 258400,
+      usedPercent: 57.9,
+      cacheHitPercent: 94.2
+    });
+
+    // Live updates reflected step 1 rollout (78,000 / 258,400) before step 2 (149,663 / 258,400)
+    const step1Snap = liveUpdates.find(u => u.codexContextWindow?.usedTokens === 78000);
+    assert.ok(step1Snap, 'Expected live step 1 rollout context update');
+    assert.equal(step1Snap.codexContextWindow.maxTokens, 258400);
+    assert.equal(step1Snap.codexContextWindow.usedPercent, 30.2);
+    assert.equal(step1Snap.codexContextWindow.cacheHitPercent, 80);
+
+    const step2Snap = liveUpdates.find(u => u.codexContextWindow?.usedTokens === 149663);
+    assert.ok(step2Snap, 'Expected live step 2 rollout context update');
+    assert.equal(step2Snap.codexContextWindow.maxTokens, 258400);
+    assert.equal(step2Snap.codexContextWindow.usedPercent, 57.9);
+    assert.equal(step2Snap.codexContextWindow.cacheHitPercent, 94.2);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('runCodexExec inactivity watchdog keeps active streaming runs alive past idleTimeoutMs and terminates genuinely stalled runs', async () => {
+  const tmp = makeTempDir('agy-codex-idle-');
+  try {
+    const fakeBin = join(tmp.dir, 'codex-idle-bin');
+    // 1. Active worker emitting chunks every 45ms survives past idleTimeoutMs=120ms and completes cleanly
+    const activeRes = await runCodexExec({
+      binPath: fakeBin,
+      prompt: 'keep streaming',
+      cwd: tmp.dir,
+      timeoutMs: 5000,
+      idleTimeoutMs: 120,
+      spawnFn: () => {
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.stdin = new PassThrough();
+        child.exitCode = null;
+        child.killed = false;
+        child.kill = () => { child.killed = true; child.exitCode = 1; child.emit('close', 1); };
+        child.stdin.end = (_d, _e, cb) => {
+          if (typeof cb === 'function') cb(null);
+          setTimeout(() => child.stdout.write(JSON.stringify({ type: 'turn.started' }) + '\n'), 45);
+          setTimeout(() => child.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'working' } }) + '\n'), 90);
+          setTimeout(() => child.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Survived past idle window!' } }) + '\n'), 140);
+          setTimeout(() => {
+            child.stdout.end(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 20 } }) + '\n');
+            child.exitCode = 0;
+            child.emit('close', 0);
+          }, 175);
+        };
+        return child;
+      }
+    });
+    assert.equal(activeRes.ok, true);
+    assert.equal(activeRes.text, 'Survived past idle window!');
+
+    // 2. Truly silent stalled process gets reaped cleanly by idleTimeoutMs=80ms well before timeoutMs=5000ms
+    await assert.rejects(
+      () => runCodexExec({
+        binPath: fakeBin,
+        prompt: 'hang forever',
+        cwd: tmp.dir,
+        timeoutMs: 5000,
+        idleTimeoutMs: 80,
+        spawnFn: () => {
+          const child = new EventEmitter();
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          child.stdin = new PassThrough();
+          child.exitCode = null;
+          child.killed = false;
+          // Keep a ref'd handle simulating a live hung OS process so Node 22 does not trigger beforeExit before idleTimeoutMs fires.
+          const keepAlive = setTimeout(() => {}, 10_000);
+          child.kill = () => { clearTimeout(keepAlive); child.killed = true; child.exitCode = 1; child.emit('close', 1); };
+          child.stdin.end = (_d, _e, cb) => { if (typeof cb === 'function') cb(null); };
+          return child;
+        }
+      }),
+      err => err.code === 'TIMEOUT' && /stalled with no activity/i.test(err.message)
     );
   } finally {
     tmp.clean();
