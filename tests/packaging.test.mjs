@@ -375,3 +375,15 @@ test('PR #164 package manifest includes all 4 Office Preview modules and validat
     assert.throws(() => validatePackage(missingOne), new RegExp(requiredPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   }
 });
+
+test('Codex fusion manifest includes lib/external-process-guard.mjs and scripts/codex-dispatch.mjs as required runtime files', () => {
+  const paths = new Set(bundle.files.map(f => f.path));
+  for (const requiredPath of ['lib/external-process-guard.mjs', 'scripts/codex-dispatch.mjs']) {
+    assert.equal(paths.has(requiredPath), true, `missing ${requiredPath} in bundle`);
+    const missingOne = {
+      ...bundle,
+      files: bundle.files.filter(f => f.path !== requiredPath)
+    };
+    assert.throws(() => validatePackage(missingOne), new RegExp(requiredPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  }
+});

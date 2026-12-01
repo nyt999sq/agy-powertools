@@ -13,10 +13,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { completeText } from '../lib/ai-provider.mjs';
+import { parseDispatchArgs, runDispatchCli } from '../scripts/codex-dispatch.mjs';
 import {
   computeLineDiffStats,
   computeTelemetrySnapshot,
@@ -2748,16 +2749,19 @@ test('cleanup invariants: deleted files gone, zero-hook hooks.json, clean mcp_co
     'lib/model-context.mjs',
     'lib/external-compaction.mjs',
     'lib/codex-bridge.mjs',
+    'lib/external-process-guard.mjs',
     'lib/translator.mjs',
     'lib/intent-predictor.mjs',
     'lib/settings.mjs',
     'lib/external-agent.mjs',
     'scripts/external-agent-mcp.mjs',
+    'scripts/codex-dispatch.mjs',
     'mcp_config.json',
     'hooks.json',
     'skills/external-subagent/SKILL.md',
     'lib/package.mjs',
     'tests/codex-bridge.test.mjs',
+    'tests/external-process-guard.test.mjs',
     'tests/model-context.test.mjs',
     'tests/external-compaction.test.mjs',
     'tests/external-agent.test.mjs'
@@ -2768,7 +2772,7 @@ test('cleanup invariants: deleted files gone, zero-hook hooks.json, clean mcp_co
     const content = readFileSync(resolve(rel), 'utf8');
     assert.equal(forbiddenMiddleDotRe.test(content), false, `Forbidden middle dot found in ${rel}`);
     assert.equal(forbiddenLocalPathRe.test(content), false, `Forbidden local path found in ${rel}`);
-    if (rel === 'lib/external-agent.mjs' || rel === 'lib/codex-bridge.mjs') {
+    if (rel === 'lib/external-agent.mjs' || rel === 'lib/codex-bridge.mjs' || rel === 'lib/external-process-guard.mjs' || rel === 'scripts/codex-dispatch.mjs') {
       assert.equal(new RegExp('shell\\s*:\\s*tr' + 'ue').test(content), false, `shell-true found in ${rel}`);
     }
   }
@@ -3427,4 +3431,361 @@ test('Direct worker actually retries a terminated response with UND_ERR_SOCKET',
   assert.equal(calls, 2);
   assert.equal(result.ok, true, result.error);
   assert.equal(result.text, 'Recovered after socket interruption');
+});
+
+test('forkWorker supports Codex thread/fork and Direct-API deep-clone, enforces mutual exclusion, and blocks ephemeral continue/fork', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-fork-test-'));
+  const ws = join(dir, 'ws');
+  const dataDir = join(dir, 'data');
+  mkdirSync(ws, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalWorkerTarget: 'codex::gpt-6.2-sol',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+
+  const codexCalls = [];
+  const codexSvc = createExternalAgentService({
+    dataDir,
+    listCodexModelsFn: async () => ({
+      available: true,
+      path: '/fake/codex',
+      version: '0.172.0',
+      source: 'codex-cli',
+      fromPath: true,
+      hasCodexHome: true,
+      defaultModel: 'gpt-6.2-sol',
+      defaultEffort: 'high',
+      models: [{
+        model: 'gpt-6.2-sol',
+        displayName: 'GPT-6.2-Sol',
+        isDefault: true,
+        defaultReasoningEffort: 'high',
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }]
+      }]
+    }),
+    runCodexTurnFn: async opts => {
+      codexCalls.push(opts);
+      const isFork = Boolean(opts.forkFromThreadId);
+      const tid = isFork ? 'thr_codex_fork_2' : (opts.ephemeral ? 'thr_ephem_1' : 'thr_codex_base_1');
+      return {
+        ok: true,
+        transport: 'app-server',
+        threadId: tid,
+        ephemeral: Boolean(opts.ephemeral),
+        resumeCommand: opts.ephemeral ? '' : `codex resume ${tid}`,
+        actualModel: opts.model || 'gpt-6.2-sol',
+        actualReasoningEffort: opts.reasoningEffort || 'high',
+        text: isFork ? 'Forked reply' : 'Base reply',
+        steps: [{ index: 1, thinking: '', text: isFork ? 'Forked reply' : 'Base reply', toolCalls: [] }],
+        usage: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 10, totalTokens: 30 },
+        touchedFiles: [],
+        totalAdded: 0,
+        totalRemoved: 0,
+        durationMs: 15
+      };
+    }
+  });
+
+  // 1. Mutual exclusion between sessionId and forkFromSessionId
+  const conflict = await codexSvc.runWorker({
+    prompt: 'Conflict',
+    cwd: ws,
+    sessionId: 'codex_aaa',
+    forkFromSessionId: 'codex_bbb'
+  });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.code, 'invalid-argument');
+
+  // 2. Ephemeral session blocks continueWorker & forkWorker
+  const ephem = await codexSvc.runWorker({ prompt: 'One shot', cwd: ws, ephemeral: true });
+  assert.equal(ephem.ok, true, ephem.error);
+  assert.equal(ephem.ephemeral, true);
+  assert.equal(ephem.resumeCommand, '');
+  const contEphem = await codexSvc.continueWorker({ sessionId: ephem.sessionId, prompt: 'Continue?' });
+  assert.equal(contEphem.ok, false);
+  assert.equal(contEphem.code, 'session-ephemeral');
+  const forkEphem = await codexSvc.forkWorker({ forkFromSessionId: ephem.sessionId, prompt: 'Fork?' });
+  assert.equal(forkEphem.ok, false);
+  assert.equal(forkEphem.code, 'session-ephemeral');
+
+  // 3. Persistent Codex session forks via thread/fork into a distinct sessionId
+  const base = await codexSvc.runWorker({ prompt: 'Initial Codex task', cwd: ws });
+  assert.equal(base.ok, true, base.error);
+  const forked = await codexSvc.runWorker({ forkFromSessionId: base.sessionId, prompt: 'Explore alternative' });
+  assert.equal(forked.ok, true, forked.error);
+  assert.notEqual(forked.sessionId, base.sessionId);
+  assert.equal(forked.forkedFromSessionId, base.sessionId);
+  assert.equal(forked.codexThreadId, 'thr_codex_fork_2');
+  assert.equal(codexCalls.at(-1).forkFromThreadId, 'thr_codex_base_1');
+
+  // 4. Direct-API forkWorker deep-clones messages without mutating source session
+  const { service: apiSvc, cwd: apiCwd } = makeDirectWorkerFixture(t, {
+    completeAgentTurnFn: async ({ messages }) => {
+      const lastUser = messages.filter(m => m.role === 'user').at(-1)?.content || '';
+      return {
+        ok: true,
+        text: `Reply:${lastUser}`,
+        thinking: '',
+        toolCalls: [],
+        serverToolCalls: [],
+        usage: { inputTokens: 15, outputTokens: 5, cachedInputTokens: 0 }
+      };
+    }
+  });
+  const apiBase = await apiSvc.runWorker({ prompt: 'Base API prompt', cwd: apiCwd, enableProviderWebSearch: false });
+  assert.equal(apiBase.ok, true, apiBase.error);
+  const beforeTurns = apiSvc.getSessionDetail({ sessionId: apiBase.sessionId }).session.turns.length;
+
+  const apiFork = await apiSvc.forkWorker({ forkFromSessionId: apiBase.sessionId, prompt: 'Forked API prompt', enableProviderWebSearch: false });
+  assert.equal(apiFork.ok, true, apiFork.error);
+  assert.notEqual(apiFork.sessionId, apiBase.sessionId);
+  assert.equal(apiFork.forkedFromSessionId, apiBase.sessionId);
+  assert.equal(apiSvc.getSessionDetail({ sessionId: apiBase.sessionId }).session.turns.length, beforeTurns, 'source session must remain unmutated after fork');
+  assert.equal(apiSvc.getSessionDetail({ sessionId: apiFork.sessionId }).session.turns.length, beforeTurns + 1);
+});
+
+test('lightweight isolation defaults to zero-worktree with changeAudit/allowedFiles and supports opt-in detached worktree auto-clean & preserve', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-isolation-test-'));
+  const repoDir = join(dir, 'repo');
+  const dataDir = join(dir, 'data');
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const git = args => {
+    const res = spawnSync('git', args, { cwd: repoDir, encoding: 'utf8', shell: false });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  git(['init', '-b', 'main']);
+  git(['config', 'user.email', 'test@example.com']);
+  git(['config', 'user.name', 'Test User']);
+  writeFileSync(join(repoDir, 'allowed.txt'), 'v1\n', 'utf8');
+  writeFileSync(join(repoDir, 'other.txt'), 'v1\n', 'utf8');
+  git(['add', '.']);
+  git(['commit', '-m', 'init']);
+  // Pre-existing dirty change in main workspace must work seamlessly in default isolation="none"
+  writeFileSync(join(repoDir, 'preexisting-dirty.txt'), 'dirty\n', 'utf8');
+
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalWorkerTarget: 'codex::gpt-6.2-sol',
+    externalPermission: 'workspace-write'
+  }), 'utf8');
+
+  let actionOnRun = () => {};
+  const svc = createExternalAgentService({
+    dataDir,
+    listCodexModelsFn: async () => ({
+      available: true,
+      path: '/fake/codex',
+      version: '0.172.0',
+      source: 'codex-cli',
+      fromPath: true,
+      hasCodexHome: true,
+      defaultModel: 'gpt-6.2-sol',
+      defaultEffort: 'high',
+      models: [{ model: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }]
+    }),
+    runCodexTurnFn: async opts => {
+      actionOnRun(opts.cwd);
+      return {
+        ok: true,
+        transport: 'app-server',
+        threadId: 'thr_iso_1',
+        resumeCommand: 'codex resume thr_iso_1',
+        text: 'Done',
+        steps: [{ index: 1, thinking: '', text: 'Done', toolCalls: [] }],
+        usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
+        touchedFiles: [],
+        totalAdded: 0,
+        totalRemoved: 0,
+        durationMs: 10
+      };
+    }
+  });
+
+  // 1. Default isolation='none': zero worktrees created, pre-existing dirty file not falsely blamed, out-of-scope edit flagged
+  actionOnRun = cwd => {
+    assert.equal(realpathSync(cwd), realpathSync(repoDir));
+    writeFileSync(join(cwd, 'allowed.txt'), 'v2\n', 'utf8');
+    writeFileSync(join(cwd, 'other.txt'), 'v2\n', 'utf8');
+  };
+  const noneRes = await svc.runWorker({
+    prompt: 'Edit files directly',
+    cwd: repoDir,
+    permission: 'workspace-write',
+    allowedFiles: ['allowed.txt']
+  });
+  assert.equal(noneRes.ok, true, noneRes.error);
+  assert.equal(noneRes.isolation, 'none');
+  assert.equal(noneRes.worktreePath, undefined);
+  assert.equal(noneRes.changeAudit.passed, false);
+  assert.deepEqual(noneRes.changeAudit.changedFiles, ['allowed.txt', 'other.txt']);
+  assert.deepEqual(noneRes.changeAudit.outOfScopeFiles, ['other.txt']);
+  assert.equal(git(['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree ')).length, 1);
+
+  // 2. Opt-in isolation='worktree' with NO changes -> detached HEAD, zero new branches, auto-cleaned
+  let seenCleanWtCwd = '';
+  actionOnRun = cwd => { seenCleanWtCwd = cwd; };
+  const cleanWtRes = await svc.runWorker({
+    prompt: 'Inspect in detached worktree without editing',
+    cwd: repoDir,
+    permission: 'workspace-write',
+    isolation: 'worktree'
+  });
+  assert.equal(cleanWtRes.ok, true, cleanWtRes.error);
+  assert.equal(cleanWtRes.isolation, 'worktree');
+  assert.equal(cleanWtRes.worktreePath, undefined, 'unchanged detached worktree must be auto-cleaned');
+  assert.notEqual(seenCleanWtCwd, realpathSync(repoDir));
+  assert.equal(existsSync(seenCleanWtCwd), false);
+  assert.deepEqual(git(['branch', '--list']).split('\n').map(s => s.replace(/^\*\s*/, '').trim()).filter(Boolean), ['main']);
+
+  // 3. Opt-in isolation='worktree' WITH changes -> detached worktree preserved with changeAudit, zero new branches
+  let seenDirtyWtCwd = '';
+  actionOnRun = cwd => {
+    seenDirtyWtCwd = cwd;
+    writeFileSync(join(cwd, 'allowed.txt'), 'isolated-change\n', 'utf8');
+  };
+  const dirtyWtRes = await svc.runWorker({
+    prompt: 'Edit inside detached worktree',
+    cwd: repoDir,
+    permission: 'workspace-write',
+    isolation: 'worktree'
+  });
+  assert.equal(dirtyWtRes.ok, true, dirtyWtRes.error);
+  assert.equal(dirtyWtRes.isolation, 'worktree');
+  assert.ok(dirtyWtRes.worktreePath && existsSync(dirtyWtRes.worktreePath), 'modified worktree must be preserved');
+  assert.deepEqual(dirtyWtRes.changeAudit.changedFiles, ['allowed.txt']);
+  assert.deepEqual(git(['branch', '--list']).split('\n').map(s => s.replace(/^\*\s*/, '').trim()).filter(Boolean), ['main']);
+  // Cleanup preserved worktree before t.after removes repo
+  spawnSync('git', ['worktree', 'remove', '--force', seenDirtyWtCwd], { cwd: repoDir, shell: false });
+});
+
+test('scripts/codex-dispatch.mjs non-MCP CLI binds parentConversationId via active-context, enforces configured Codex catalog, and supports models/ask/run/status/stop', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-dispatch-cli-'));
+  const ws = join(dir, 'ws');
+  const dataDir = join(dir, 'data');
+  mkdirSync(ws, { recursive: true });
+  mkdirSync(join(dataDir, 'external-workers'), { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const parsedArgs = parseDispatchArgs(['run', '--model', 'gpt-6.2-astra', '--effort', 'max', '--isolation', 'worktree', '--allowed-files', 'a.js,b.js', '--json', 'Check code']);
+  assert.equal(parsedArgs.command, 'run');
+  assert.equal(parsedArgs.flags.model, 'gpt-6.2-astra');
+  assert.equal(parsedArgs.flags.effort, 'max');
+  assert.equal(parsedArgs.flags.isolation, 'worktree');
+  assert.deepEqual(parsedArgs.flags.allowedFiles, ['a.js', 'b.js']);
+
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalWorkerTarget: 'codex::gpt-6.2-sol',
+    externalCodexEffort: 'high',
+    externalPermission: 'read-only'
+  }), 'utf8');
+  writeFileSync(join(dataDir, 'external-workers', 'active-context.json'), JSON.stringify({
+    version: 1,
+    pid: process.pid,
+    activeConversationId: 'conv-ide-999',
+    windows: [{ targetId: 'win-1', conversationId: 'conv-ide-999', focused: true, cwd: ws, updatedAt: Date.now() }],
+    updatedAt: Date.now()
+  }), 'utf8');
+
+  const svc = createExternalAgentService({
+    dataDir,
+    listCodexModelsFn: async () => ({
+      available: true,
+      path: '/fake/codex',
+      version: '0.172.0',
+      source: 'codex-cli',
+      fromPath: true,
+      hasCodexHome: true,
+      catalogSource: 'models-cache',
+      defaultModel: 'gpt-6.2-sol',
+      defaultEffort: 'high',
+      models: [
+        {
+          model: 'gpt-6.2-sol',
+          displayName: 'GPT-6.2-Sol',
+          isDefault: true,
+          defaultReasoningEffort: 'high',
+          supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }]
+        }
+      ]
+    }),
+    runCodexTurnFn: async opts => ({
+      ok: true,
+      transport: 'app-server',
+      threadId: 'thr_cli_1',
+      resumeCommand: 'codex resume thr_cli_1',
+      actualModel: opts.model || 'gpt-6.2-sol',
+      actualReasoningEffort: opts.reasoningEffort || 'high',
+      text: `CLI:${opts.prompt}`,
+      steps: [{ index: 1, thinking: '', text: `CLI:${opts.prompt}`, toolCalls: [] }],
+      usage: { inputTokens: 12, cachedInputTokens: 0, outputTokens: 6, totalTokens: 18 },
+      touchedFiles: [],
+      totalAdded: 0,
+      totalRemoved: 0,
+      durationMs: 12
+    })
+  });
+
+  const makeBuffers = () => {
+    let out = '';
+    let err = '';
+    return {
+      stdout: { write: s => { out += String(s); } },
+      stderr: { write: s => { err += String(s); } },
+      getOut: () => out,
+      getErr: () => err
+    };
+  };
+
+  const cliEnv = {};
+
+  // 1. models --json
+  const bModels = makeBuffers();
+  const modelsRes = await runDispatchCli(['models', '--data-dir', dataDir, '--json'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bModels.stdout, stderr: bModels.stderr });
+  assert.equal(modelsRes.exitCode, 0);
+  const modelsJson = JSON.parse(bModels.getOut());
+  assert.equal(modelsJson.codex.catalogSource, 'models-cache');
+  assert.equal(modelsJson.codex.models[0].model, 'gpt-6.2-sol');
+
+  // 2. Unconfigured model rejected when enforceConfiguredCatalog is active (default)
+  const bBadModel = makeBuffers();
+  const badModelRes = await runDispatchCli(['run', '--data-dir', dataDir, '--cwd', ws, '--model', 'unconfigured-model', '--json', 'Hi'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bBadModel.stdout, stderr: bBadModel.stderr });
+  assert.equal(badModelRes.exitCode, 1);
+  assert.equal(JSON.parse(bBadModel.getOut()).code, 'codex-model-not-configured');
+
+  // 3. Unsupported effort rejected
+  const bBadEffort = makeBuffers();
+  const badEffortRes = await runDispatchCli(['run', '--data-dir', dataDir, '--cwd', ws, '--model', 'gpt-6.2-sol', '--effort', 'ultra', '--json', 'Hi'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bBadEffort.stdout, stderr: bBadEffort.stderr });
+  assert.equal(badEffortRes.exitCode, 1);
+  assert.equal(JSON.parse(bBadEffort.getOut()).code, 'codex-effort-not-supported');
+
+  // 4. Valid run binds automatically to IDE parentConversationId via active-context.json
+  const bRun = makeBuffers();
+  const runRes = await runDispatchCli(['run', '--data-dir', dataDir, '--cwd', ws, '--role', 'Review Worker', '--json', 'Review diff'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bRun.stdout, stderr: bRun.stderr });
+  assert.equal(runRes.exitCode, 0);
+  const runJson = JSON.parse(bRun.getOut());
+  assert.equal(runJson.ok, true);
+  assert.equal(runJson.transport, 'app-server');
+  assert.equal(runJson.parentConversationId, 'conv-ide-999');
+  assert.equal(runJson.text, 'CLI:Review diff');
+
+  // 5. status --json locates the session persisted to shared Powertools state
+  const bStatus = makeBuffers();
+  const statusRes = await runDispatchCli(['status', '--data-dir', dataDir, '--session', runJson.sessionId, '--json'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bStatus.stdout, stderr: bStatus.stderr });
+  assert.equal(statusRes.exitCode, 0);
+  assert.equal(JSON.parse(bStatus.getOut()).found, true);
+
+  // 6. ask --json works cleanly
+  const bAsk = makeBuffers();
+  const askRes = await runDispatchCli(['ask', '--data-dir', dataDir, '--cwd', ws, '--json', 'Quick check'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bAsk.stdout, stderr: bAsk.stderr });
+  assert.equal(askRes.exitCode, 0);
+  assert.equal(JSON.parse(bAsk.getOut()).text, 'CLI:Quick check');
 });

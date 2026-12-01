@@ -4533,6 +4533,108 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
 });
 
+test('Settings keeps saved Codex effort visible on catalog fallback, warns on unconfigured Codex model, and Workspace renders live activeAction, stall warning, rerouted/worktree/audit badges', async () => {
+  const changes = [];
+  const codexCatalog = {
+    available: true,
+    version: '0.172.0',
+    source: 'codex-cli',
+    path: '/usr/local/bin/codex',
+    catalogSource: 'models-cache',
+    defaultModel: 'gpt-6.2-sol',
+    defaultEffort: 'high',
+    models: [
+      {
+        model: 'gpt-6.2-sol',
+        displayName: 'GPT-6.2-Sol',
+        isDefault: true,
+        defaultReasoningEffort: 'high',
+        supportedReasoningEfforts: [
+          { reasoningEffort: 'low', description: 'Fast' },
+          { reasoningEffort: 'high', description: 'Deep' },
+          { reasoningEffort: 'max', description: 'Maximum' }
+        ]
+      }
+    ]
+  };
+
+  const runningWorker = {
+    sessionId: 'codex_live_stall_1',
+    backend: 'codex',
+    role: 'Codex Reviewer',
+    target: 'codex::gpt-6.2-sol',
+    model: 'gpt-6.2-sol',
+    actualModel: 'gpt-6.1-sol',
+    rerouted: true,
+    reroutedFrom: 'gpt-6.2-sol',
+    reasoningEffort: 'max',
+    status: 'running',
+    phase: 'tool',
+    activeAction: 'Running: npm test',
+    stalled: true,
+    silentMs: 195_000,
+    stallWarning: 'No new events for 195s (phase: tool, action: Running: npm test)',
+    worktreePath: '/tmp/worktrees/codex_live_stall_1',
+    changeAudit: { passed: false, changedFiles: ['a.js'], outOfScopeFiles: ['a.js'], reasons: ['Files modified outside allowedFiles: a.js'] },
+    startedAt: 1000,
+    updatedAt: 2000,
+    durationMs: 195_000,
+    usage: { inputTokens: 1200, cachedInputTokens: 600, outputTokens: 80, totalTokens: 1280 },
+    turns: [{ id: 't1', prompt: 'Audit repo', steps: [{ index: 1, thinking: 'Checking...', text: '', toolCalls: [] }], status: 'running' }]
+  };
+
+  const ui = createPanelHarness(
+    null,
+    {
+      enabled: true,
+      language: 'zh-CN',
+      externalSubagents: true,
+      externalWorkerTarget: 'codex::legacy-removed-model',
+      externalCodexEffort: 'max',
+      externalPermission: 'read-only'
+    },
+    {
+      onChange: patch => changes.push(patch),
+      externalWorkers: () => ({ codex: codexCatalog, active: [runningWorker], recent: [] }),
+      externalWorkerDetail: id => (id === 'codex_live_stall_1' ? runningWorker : null),
+      listExternalWorkers: async () => ({ ok: true, enabled: true, codex: codexCatalog, providers: [], activeWorkers: [runningWorker], recentWorkers: [] }),
+      getExternalWorkerStatus: async () => ({ active: [runningWorker], recent: [] }),
+      getExternalWorkerDetail: async id => ({ ok: true, session: id === 'codex_live_stall_1' ? runningWorker : null })
+    }
+  );
+
+  // 1. Settings (Beta tab) shows unconfigured-model warning AND keeps Reasoning Effort row visible so saved effort never disappears
+  let settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-settings-cat-beta').props.onClick();
+  settingsTree = ui.renderSettings();
+  const drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
+  assert.ok(drawer);
+  const warningNode = ui.find(drawer, 'agy-setting-externalWorkerTarget-warning');
+  assert.ok(warningNode, 'Unconfigured saved Codex model must display a clear warning');
+  const effortRow = ui.find(drawer, 'agy-setting-row-externalCodexEffort');
+  assert.ok(effortRow, 'Reasoning effort selector must remain visible when saved Codex model misses catalog');
+  assert.ok(ui.find(effortRow, 'agy-setting-externalCodexEffort-max'));
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
+
+  // 2. Overview row shows stalled amber indicator and zero middle dots
+  const ovTree = ui.renderOverviewExternalWorkers();
+  assert.ok(ui.find(ovTree, 'agy-external-worker-row-stalled-codex_live_stall_1'), 'Overview row should render stalled icon');
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(ovTree)), false);
+
+  // 3. SubagentWorkspaceView renders activeAction, soft stall warning, rerouted badge, worktree badge, and audit warning
+  const wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'codex_live_stall_1' });
+  const liveNode = ui.find(wsTree, 'agy-subws-live-status');
+  assert.ok(liveNode);
+  assert.ok(ui.collectText(liveNode).includes('Running: npm test'), 'Live status should display activeAction');
+  const stallNode = ui.find(wsTree, 'agy-subws-stall-warning');
+  assert.ok(stallNode);
+  assert.ok(ui.collectText(stallNode).includes('195s'));
+  assert.ok(ui.collectText(ui.find(wsTree, 'agy-subws-rerouted-badge')).includes('rerouted -> gpt-6.1-sol'));
+  assert.ok(ui.find(wsTree, 'agy-subws-worktree-badge'));
+  assert.ok(ui.find(wsTree, 'agy-subws-audit-warning'));
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(wsTree)), false);
+});
+
 test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Collapsible, Native User Bubble, and Escape handling work cleanly', () => {
   const nativeMdCalls = [];
   const k0Calls = [];
