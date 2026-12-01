@@ -215,6 +215,20 @@ Her ayar **Powertools -> Ayarlar** altında canlı olarak uygulanır ve otomatik
 <a id="surum-notlari"></a>
 ## Sürüm Notları
 
+### v2.20.0-beta.4
+
+**Yeni Özellikler (Beta Ön Sürümü)**
+- `subagent` Alt ajan `Yürütme modeli` seçicisi üç sütunlu sağlayıcı / model / düşünme düzeyi seçicisine yükseltildi; özel sağlayıcı modelleri için dört protokolde (OpenAI / Responses / Anthropic / Gemini) düşünme düzeyi yapılandırmasını destekler, önce API yetenek üst verilerini okur ve eksik olduğunda kullanılabilir düzeyleri model ailesine göre filtreler (#228, teşekkürler @huangjinbo)
+- `browser` Sohbet ve giriş iyileştirmeleri altına varsayılan olarak kapalı `Yerleşik tarayıcıda yerel HTML önizlemesi (Beta)` anahtarı eklendi; yerleşik tarayıcı adres çubuğunun yanından, `.html` dosya sağ tık menüsünden ve adres çubuğuna girilen yerel yollardan 128 bit rastgele belirteçle korunan geri döngü (loopback) rotası üzerinden yerel HTML ve aynı dizindeki kaynakları güvenli biçimde önizler (#233, teşekkürler @meruchan0623)
+- `stats` Hız göstergesi çizgi grafiğine istek başına önbellek isabet oranı eğrisi (%0–%100) ve altta çift gösterge değerleri eklendi; uzun model adları artık sıra numaralarını kapatmaz ve önbellek verisi olmadığında grafik otomatik olarak tek eğriye döner (PR #230, teşekkürler @qimengdunjia)
+- `translate` Düşünme süreci çevirisi ve yeni sohbet başlığı otomatik çevirisi için paylaşılan `Hedef dil` seçeneği eklendi; varsayılan olarak `Arayüz dilini izle` ayarındadır, ayrı bir hedef dil seçilmesine ve önbelleğin bağımsız yalıtılmasına olanak tanır (PR #221, teşekkürler @Aegisir)
+- `motion` macOS parıltı ve animasyon ayarlarına varsayılanı `Ekrana uydur` olan `Animasyon kare hızı` üst sınırı (15 / 24 / 30 / 45 / 60 FPS) eklendi; yüksek yenileme hızlı ekranlarda GPU kullanımını azaltmak için durum animasyonlarını ve 3D ilerleme küresini tek elden sınırlar (PR #226, teşekkürler @F1yingWhite)
+
+**İyileştirmeler ve Uyumluluk**
+- `chat` PR #219 iyileştirmeleri dahil edildi: ana sohbet düşünme blokları ve MCP kartlarının otomatik daraltılması kabarcıklanmayan React `onClick` işleyicilerine taşındı ve görünür açılır katmanlar açıkken tarama duraklatıldı; MCP otomatik daraltma altına `Daraltma zamanlaması` alt seçeneği eklendi (varsayılan `Tamamlanınca otomatik daralt`, isteğe bağlı `Hemen daralt`; onay bekleyen, hatalı ve elle genişletilen kartlar her zaman korunur, teşekkürler @soaringmz)
+- `compat` Topluluk tamamlayıcı uzantılarının güvenle bir arada çalışabilmesi için temel MutationObserver ve DOM tarayıcılarında (`native-ui` / `native-beta-ai` / `native-i18n`, ayrıca i18n içinde `[translate="no"]`) `[data-agy-ext-root]` düğümleri tutarlı biçimde yok sayılır (teşekkürler @holoiallo)
+- `v2.19.5` sürümündeki tüm kararlı değişiklikleri içerir (Tayca ve 16 küresel para birimi PR #232, temkinli arka plan kota eşitlemesi #231 ve ayarlar sayfası tipografi ile yazı kalınlığı birleştirmesi #225)
+
 ### v2.20.0-beta.3
 
 **Yeni Özellikler (Beta Ön Sürümü)**
@@ -235,6 +249,16 @@ Her ayar **Powertools -> Ayarlar** altında canlı olarak uygulanır ve otomatik
 
 **Hata Düzeltmeleri**
 - `v2.19.3` sürümündeki tüm düzeltmeleri içerir (`sync --disable` ve anlık görüntü sıralaması #180, fiyatlandırılmamış model kota takibi #182 ve alt ajan `waitMs: 0`/`async: true` ile belirtilmeyen `cwd` koruması #183)
+
+### v2.19.5
+
+**Yeni Özellikler**
+- `i18n` Yerel menüleri, ayarlar sayfasını, geri sayımları ve düşünme çevirisi atlama algılamasını kapsayan Tayca (`ไทย`, 13. arayüz dili) eklendi (PR #232, teşekkürler @EEMEEMMEEx)
+- `pricing` Canlı döviz kuru gösterimi 16 küresel para birimine (`USD`, `CNY`, `HKD`, `TWD`, `EUR`, `GBP`, `JPY`, `KRW`, `THB`, `SGD`, `CAD`, `AUD`, `BRL`, `TRY`, `VND`, `RUB`) genişletildi; `JPY`/`KRW`/`VND` için ondalıksız otomatik biçimlendirme ve eski `fx-rate.json` önbellekleriyle geriye dönük uyumluluk sağlandı (PR #232 temel alınarak genişletildi, teşekkürler @EEMEEMMEEx)
+
+**Hata Düzeltmeleri**
+- `quota` Arka plan kota eşitleme ilkesi sıkılaştırıldı: periyodik arka plan yoklaması, her tur sonundaki eşitleme ve Genel Bakış'ın normal açılışı artık arka planda otomatik olarak `forceRefresh: true` tetiklemeden yalnızca istemcinin yerel `language_server` önbelleğini okur; kota göstergeleri ile otomatik hesap değiştirme kapalıysa ve panel açık değilse arka plan yoklaması durdurulur; elle yenilemeye 30 saniyelik, kota tükendiğinde otomatik hesap değiştirme doğrulamasına ise 5 dakikalık bekleme süresi eklendi (#231, teşekkürler @xCube007)
+- `ui` Ayarlar sayfasındaki ana satırlar ile alt çekmece başlıkları, kaydırıcı etiketleri ve açıklama metinlerinin yazı tipi boyutu, kalınlık ve satır yüksekliği hiyerarşisi birleştirildi; macOS ve diğer platformlarda alt öğe etiketlerinin üst satırlardan daha kalın veya sıkışık görünmesi giderildi (#225, teşekkürler @inkcoalw-arch)
 
 ### v2.19.4
 

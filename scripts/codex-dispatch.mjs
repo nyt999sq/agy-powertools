@@ -270,8 +270,9 @@ function formatModelsSummary(listing) {
   if (listing?.settings?.externalWorkerTarget) {
     lines.push(`Configured default target: ${listing.settings.externalWorkerTarget}`);
   }
-  if (listing?.settings?.externalCodexEffort) {
-    lines.push(`Configured default effort: ${listing.settings.externalCodexEffort}`);
+  const defaultEffort = listing?.settings?.externalWorkerEffort || listing?.settings?.externalCodexEffort || '';
+  if (defaultEffort) {
+    lines.push(`Configured default effort: ${defaultEffort}`);
   }
   const models = Array.isArray(codex.models) ? codex.models : [];
   if (models.length === 0) {

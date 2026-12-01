@@ -25,19 +25,19 @@ Call these 3 tools directly with `call_mcp_tool`:
    - Optional argument: `forceCodexCatalog` (boolean, bypasses the 60s Codex catalog cache).
 2. `external_ask`
    - Fast single-turn question, architecture check, or second-opinion request across Direct-API or Native Codex targets.
-   - Arguments: `prompt` (required), plus optional `target`, `systemPrompt`, `reasoningEffort` (for Codex targets), `timeoutMs`.
+   - Arguments: `prompt` (required), plus optional `target`, `systemPrompt`, `reasoningEffort`, `timeoutMs`.
 3. `external_worker_run`
    - Full autonomous workspace subagent with background execution, live session persistence, diff tracking, and context window / tok/s telemetry.
    - Always pass `prompt` and the absolute project `cwd` when starting a worker or following up on a finished session. For `waitOnly: true`, pass the `sessionId` and omit `prompt` and `cwd`.
-   - Optional arguments include `target`, `sessionId`, `role`, `permission`, `reasoningEffort` (for Codex targets), `maxSteps`, `timeoutMs` (total background execution time), `waitMs` (per-call wait), and `async` (boolean, uses `waitMs: 0` unless a positive `waitMs` is supplied).
+   - Optional arguments include `target`, `sessionId`, `role`, `permission`, `reasoningEffort`, `maxSteps`, `timeoutMs` (total background execution time), `waitMs` (per-call wait), and `async` (boolean, uses `waitMs: 0` unless a positive `waitMs` is supplied).
 
 ## 3. Target Formats and Exact Model Slugs
 
-- **Direct-API target**: `<providerId>::<model>` across the 4 Direct-API protocols (`openai`, `openai-responses`, `anthropic`, `gemini`).
+- **Direct-API target**: `<providerId>::<model>` across the 4 Direct-API protocols (`openai`, `openai-responses`, `anthropic`, `gemini`). Supports `reasoningEffort` (`none`, `low`, `medium`, `high`, `xhigh`); omit it to use the user's configured `externalWorkerEffort` or the model default.
 - **Native OpenAI Codex targets**:
   - `codex::default` uses the user's local Codex CLI/Desktop default model from `~/.codex/config.toml`.
   - `codex::<exact_slug>` targets a specific Codex model. Always preserve the **exact case-sensitive slug** returned by `external_list_workers` (for example `codex::cpa/gpt-6.2-astra` or `codex::cpa/GPT-6.2-Astra`); never lowercase or rewrite model IDs.
-  - Pass `reasoningEffort` only with an effort value listed in that model's `supportedReasoningEfforts` (for example `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`). Omit it to use the user's configured `externalCodexEffort` or the model default.
+  - Pass `reasoningEffort` only with an effort value listed in that model's `supportedReasoningEfforts` (for example `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`). Omit it to use the user's configured `externalWorkerEffort` / `externalCodexEffort` or the model default.
 
 ## 4. Long-Running Tasks and Non-Aborting Background Wait
 

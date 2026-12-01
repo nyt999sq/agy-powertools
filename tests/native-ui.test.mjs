@@ -927,7 +927,7 @@ test('refreshAccount handles out-of-order concurrency, failure retry without 60s
     }
     queueMicrotask(() => {
       if (req.method === 'settings.get') {
-        p.context.__agyPowertoolsReceive(req.id, { enabled: true, multiAccount: true, language: 'zh-CN' });
+        p.context.__agyPowertoolsReceive(req.id, { enabled: true, multiAccount: true, composerQuota: true, language: 'zh-CN' });
       } else if (req.method === 'accounts.list' || req.method === 'accounts.rename' || req.method === 'accounts.refreshLocalQuotas') {
         p.context.__agyPowertoolsReceive(req.id, { ok: true, ...baseAccounts });
       } else if (req.method === 'accounts.syncActive') {
@@ -943,7 +943,7 @@ test('refreshAccount handles out-of-order concurrency, failure retry without 60s
       }
     });
   };
-  p.context.__agyInitialSettings = { enabled: true, multiAccount: true, language: 'zh-CN' };
+  p.context.__agyInitialSettings = { enabled: true, multiAccount: true, composerQuota: true, language: 'zh-CN' };
   vm.runInContext(source, p.context);
   await new Promise(r => setTimeout(r, 20));
   assert.ok(capturedEnv);
@@ -1003,55 +1003,168 @@ test('refreshAccount handles out-of-order concurrency, failure retry without 60s
   p.context.__agyPowertools.dispose();
 });
 
-test('refresh loop triggers forced quota refresh when a conversation turn finishes', async () => {
+async function quotaRefreshHarness(t, settings = {}) {
   const p = page(true);
   p.context.location.pathname = '/c/conv-turn';
   const intervalCbs = [];
-  p.context.setInterval = cb => { intervalCbs.push(cb); return intervalCbs.length; };
+  p.context.setInterval = (cb, ms) => { intervalCbs.push({ cb, ms }); return intervalCbs.length; };
+  let env;
   let execState = { conversationId: 'conv-turn', status: 2 };
+  let remainingFraction = 0.5;
+  let quickPanelOpen = false;
+  let pendingSwitch = false;
+  let manualSwitch = false;
   const quotaCalls = [];
+  const accountCalls = [];
   let fakeNow = 1_795_600_000_000;
+  const options = { enabled: true, ...settings };
+  const accounts = { activeId: 'acct-a', accounts: [{ id: 'acct-a', email: 'alice@example.com' }] };
   p.context.Date = class extends Date {
     static now() { return fakeNow; }
   };
+  const querySelector = p.document.querySelector.bind(p.document);
+  p.document.querySelector = selector => selector === '[data-testid="agy-titlebar-quick-trigger"][aria-expanded="true"]'
+    ? (quickPanelOpen ? {} : null)
+    : querySelector(selector);
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyPanels = value => { env = value; return { Page: () => null, dispose() {} }; };
   p.context.__agyNativeAdapter.executionState = () => execState;
   p.context.__agyNativeAdapter.capabilities = () => ({ email: 'alice@example.com', name: 'Alice' });
   p.context.__agyNativeAdapter.service = () => ({
     retrieveUserQuotaSummary: opts => {
-      quotaCalls.push(opts || {});
-      return Promise.resolve({ response: { groups: [] } });
+      quotaCalls.push({ ...opts });
+      return Promise.resolve({ response: { groups: [{ displayName: 'Gemini Models', buckets: [{ remainingFraction }] }] } });
     }
   });
   p.context.__agyPowertoolsHost = raw => {
     const req = JSON.parse(raw);
     queueMicrotask(() => {
-      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, { enabled: true });
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, options);
+      else if (req.method === 'settings.set') p.context.__agyPowertoolsReceive(req.id, Object.assign(options, req.settings));
       else if (req.method === 'state') p.context.__agyPowertoolsReceive(req.id, { conversationId: 'conv-turn', turns: [], requests: [] });
+      else if (req.method === 'accounts.list' || req.method === 'accounts.refreshLocalQuotas') p.context.__agyPowertoolsReceive(req.id, { ...accounts, switchPending: pendingSwitch });
+      else if (req.method === 'accounts.syncActive') {
+        accountCalls.push(req.snapshot);
+        const manualSwitchConfirmed = pendingSwitch && manualSwitch;
+        pendingSwitch = false;
+        p.context.__agyPowertoolsReceive(req.id, { ...accounts, canRecordQuota: true, confirmedQuotaEmail: 'alice@example.com', manualSwitchConfirmed });
+      }
       else p.context.__agyPowertoolsReceive(req.id, { ok: true });
     });
   };
-  p.context.__agyInitialSettings = { enabled: true };
+  p.context.__agyInitialSettings = options;
   vm.runInContext(source, p.context);
-  await new Promise(r => setTimeout(r, 20));
-  assert.equal(quotaCalls.length, 1);
-  assert.equal(Boolean(quotaCalls[0].forceRefresh), false);
+  t.after(() => p.context.__agyPowertools.dispose());
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  return {
+    env, quotaCalls, accountCalls, flush,
+    advance: ms => { fakeNow += ms; },
+    tick: async (ms = 0, running = execState.status === 2) => {
+      fakeNow += ms;
+      execState = { conversationId: 'conv-turn', status: running ? 2 : 1, notFullyIdle: false };
+      intervalCbs.find(interval => interval.ms === 2000).cb();
+      await flush();
+    },
+    openManagement: open => { p.context.location.pathname = open ? '/powertools' : '/c/conv-turn'; },
+    openQuickPanel: open => { quickPanelOpen = open; },
+    setQuota: fraction => { remainingFraction = fraction; },
+    startSwitch: async manual => { pendingSwitch = true; manualSwitch = manual; await env.loadAccounts(); }
+  };
+}
 
-  // Advance > 15s and finish the running turn -> triggers forced refresh
-  fakeNow += 20_000;
-  execState = { conversationId: 'conv-turn', status: 1, terminationReason: 0, notFullyIdle: false };
-  intervalCbs[0]();
-  await new Promise(r => setTimeout(r, 20));
-  assert.equal(quotaCalls.length, 2);
-  assert.equal(quotaCalls[1].forceRefresh, true);
+test('periodic and turn-finish quota sync read the cache with a 15-second turn-finish gap', async t => {
+  const quota = await quotaRefreshHarness(t, { composerQuota: true });
+  assert.deepEqual(quota.quotaCalls, [{}]);
+  await quota.tick(14_999, false);
+  assert.deepEqual(quota.quotaCalls, [{}]);
+  await quota.tick(0, true);
+  await quota.tick(1, false);
+  assert.deepEqual(quota.quotaCalls, [{}, {}]);
+  await quota.tick(180_000);
+  assert.deepEqual(quota.quotaCalls, [{}, {}, {}]);
+});
 
-  // Advance 3 minutes while foreground visible -> periodic poll upgrades to forceRefresh: true
-  fakeNow += 180_000;
-  intervalCbs[0]();
-  await new Promise(r => setTimeout(r, 20));
-  assert.equal(quotaCalls.length, 3);
-  assert.equal(quotaCalls[2].forceRefresh, true);
+test('idle quota polling starts and stops with management and QuickPopover visibility', async t => {
+  const quota = await quotaRefreshHarness(t, { multiAccount: true, titlebarQuickPanel: true });
+  await quota.tick(180_000, false);
+  assert.deepEqual(quota.quotaCalls, []);
+  quota.openManagement(true);
+  await quota.tick();
+  assert.deepEqual(quota.quotaCalls, [{}]);
+  quota.openManagement(false);
+  await quota.tick(60_000);
+  assert.deepEqual(quota.quotaCalls, [{}]);
+  quota.openQuickPanel(true);
+  await quota.tick();
+  assert.deepEqual(quota.quotaCalls, [{}, {}]);
+  quota.openQuickPanel(false);
+  await quota.tick(60_000);
+  assert.deepEqual(quota.quotaCalls, [{}, {}]);
+});
 
-  p.context.__agyPowertools.dispose();
+test('dashboard loads read the cache and manual quota refreshes share a 30-second cooldown', async t => {
+  const quota = await quotaRefreshHarness(t);
+  await quota.env.loadDashboard(false);
+  await quota.flush();
+  quota.advance(180_000);
+  await quota.env.loadDashboard(false);
+  await quota.flush();
+  assert.deepEqual(quota.quotaCalls, [{}, {}]);
+  await quota.env.loadDashboard(true);
+  await quota.flush();
+  await quota.env.refreshAccountQuotas();
+  quota.advance(29_999);
+  await quota.env.loadDashboard(true);
+  await quota.flush();
+  quota.advance(1);
+  await quota.env.loadDashboard(true);
+  await quota.flush();
+  assert.deepEqual(quota.quotaCalls, [{}, {}, { forceRefresh: true }, {}, {}, { forceRefresh: true }]);
+});
+
+test('confirmed manual account switch forces quota refresh during the manual cooldown', async t => {
+  const quota = await quotaRefreshHarness(t, { multiAccount: true });
+  await quota.env.refreshAccountQuotas();
+  await quota.startSwitch(false);
+  await quota.tick(2500);
+  assert.deepEqual(quota.quotaCalls, [{ forceRefresh: true }]);
+  await quota.startSwitch(true);
+  await quota.tick(2500);
+  assert.equal(quota.accountCalls.at(-2).groups, undefined, 'confirm identity before querying quota');
+  assert.deepEqual(quota.quotaCalls, [{ forceRefresh: true }, { forceRefresh: true }]);
+  await quota.env.refreshAccountQuotas();
+  assert.deepEqual(quota.quotaCalls.at(-1), {});
+});
+
+test('enabling multi-account syncs quota once and usage sync only reloads dashboard data', async t => {
+  const quota = await quotaRefreshHarness(t);
+  await quota.env.change({ syncEnabled: true });
+  await quota.env.runUsageSync();
+  await quota.flush();
+  assert.deepEqual(quota.quotaCalls, []);
+  await quota.env.change({ multiAccount: true });
+  await quota.flush();
+  assert.deepEqual(quota.quotaCalls, [{ forceRefresh: true }]);
+  await quota.tick(180_000, false);
+  assert.deepEqual(quota.quotaCalls, [{ forceRefresh: true }]);
+});
+
+test('auto-switch verification requires near depletion and waits five minutes between forced requests', async t => {
+  const quota = await quotaRefreshHarness(t, { multiAccount: true, autoSwitchAccount: true });
+  quota.setQuota(0.05);
+  await quota.tick(15_000, false);
+  assert.deepEqual(quota.quotaCalls, [{}, {}]);
+  await quota.tick(0, true);
+  await quota.tick(0, false);
+  assert.deepEqual(quota.quotaCalls, [{}, {}, { forceRefresh: true }]);
+  await quota.tick(60_000, true);
+  assert.deepEqual(quota.quotaCalls.at(-1), {});
+  await quota.tick(239_999, false);
+  assert.deepEqual(quota.quotaCalls.at(-1), {});
+  await quota.tick(0, true);
+  await quota.tick(1, false);
+  assert.deepEqual(quota.quotaCalls, [{}, {}, { forceRefresh: true }, {}, {}, { forceRefresh: true }]);
 });
 
 test('userBubbleStrength updates CSS variables and readable foreground contrast, and worked-for merges split/sibling triggers without duplicates or middle dots', async () => {
@@ -1533,10 +1646,13 @@ test('long-conversation mount skips redundant document style writes, skips uncha
   assert.ok(writesAfterBoot > 0);
   assert.ok(rendersAfterBoot >= 1);
 
-  // Mutations inside [contenteditable] or [data-markdown-root] should be ignored completely
+  // Mutations inside [contenteditable], [data-markdown-root], or [data-agy-ext-root] (plus direct [data-agy-ext-root] childList nodes) should be ignored completely
   const timersBefore = timers.length;
   observerCb([{ target: { closest: sel => sel.includes('[contenteditable]') ? {} : null } }]);
   observerCb([{ target: { closest: sel => sel.includes('[data-markdown-root]') ? {} : null } }]);
+  observerCb([{ target: { closest: sel => sel.includes('[data-agy-ext-root]') ? {} : null } }]);
+  observerCb([{ type: 'childList', target: { closest: () => null }, addedNodes: [{ nodeType: 1, matches: sel => sel.includes('[data-agy-ext-root]') }], removedNodes: [] }]);
+  observerCb([{ type: 'childList', target: { closest: () => null }, addedNodes: [], removedNodes: [{ nodeType: 1, matches: sel => sel.includes('[data-agy-ext-root]') }] }]);
   assert.equal(timers.length, timersBefore);
 
   // During active IME composition, non-ignored mutations defer mount until compositionend
@@ -2125,8 +2241,11 @@ test('native-ui auto-switch resets switchingInProgress when relaunching is false
       runningConversationIds: () => runningIds,
       capabilities: () => ({ email: 'a@example.com', model: 'Claude Opus 5.5', models: [{ modelId: 'Claude Opus 5.5' }] }),
       service: () => ({
-        retrieveUserQuotaSummary: async () => ({
-          response: { groups: [{ displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', remainingFraction: 0, resetTimeMs: Date.now() + 3600_000 }] }] }
+        retrieveUserQuotaSummary: async ({ forceRefresh } = {}) => ({
+          response: { groups: [
+            ...(forceRefresh ? [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', remainingFraction: 0 }] }] : []),
+            { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', remainingFraction: 0, resetTimeMs: Date.now() + 3600_000 }] }
+          ] }
         })
       }),
       setEnabled() {}, setStageUpdates() {}, setEfficientIO() {}, setContextLimit() {}, setSidebarProjectLimit() {},
@@ -2625,6 +2744,7 @@ test('SSH remote window mounts remote AccountSwitcher, syncs per-host accounts, 
 
   // Verify windowStartedAtMs is floored performance.timeOrigin across state/dashboard/quota.observe/accounts.syncActive
   await capturedEnv.loadDashboard(true);
+  await new Promise(resolve => setImmediate(resolve));
   const stateReq = calls.find(c => c.method === 'state');
   const dashReq = calls.find(c => c.method === 'dashboard');
   const syncReq = calls.find(c => c.method === 'accounts.syncActive');
@@ -5453,6 +5573,27 @@ test('duration carries >= 1h, tokens carry >= 1e9 to B and format zh 万/亿/萬
   assert.match(ringText, /1\.18B/);
   assert.match(ringText, /\$10\.50/);
   assert.match(compText, /Worked for 21h 53m 18s/);
+
+  // 5. Zero-decimal JPY & live multi-currency FX broadcast (JPY + THB) and Thai duration formatting
+  await capturedEnv.change({ language: 'th', tokenUnit: 'compact', currency: 'JPY' });
+  ringText = collectText(renderedByKind.get('ring'));
+  metaText = collectText(renderedByKind.get('turn-meta'));
+  assert.match(ringText, /21 ชม\. 53 น\. 18 วิ/);
+  assert.match(ringText, /¥1,575/);
+  assert.match(metaText, /¥0\.12/);
+  p.context.__agyPowertoolsSetFxRate(7.4, { CNY: 7.4, JPY: 160, THB: 35, EUR: 0.90 });
+  assert.equal(capturedEnv.fxRates().JPY, 160);
+  assert.equal(capturedEnv.fxRates().THB, 35);
+  ringText = collectText(renderedByKind.get('ring'));
+  metaText = collectText(renderedByKind.get('turn-meta'));
+  assert.match(ringText, /¥1,680/);
+  assert.match(metaText, /¥0\.13/);
+  await capturedEnv.change({ currency: 'THB' });
+  ringText = collectText(renderedByKind.get('ring'));
+  assert.match(ringText, /฿367\.50/);
+  await capturedEnv.change({ currency: 'EUR' });
+  ringText = collectText(renderedByKind.get('ring'));
+  assert.match(ringText, /€9\.45/);
   p.context.__agyPowertools.dispose();
 });
 
@@ -7075,6 +7216,7 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
     language: 'zh-CN',
     betaThinkingTranslate: false,
     betaThinkingEngine: 'free',
+    betaTranslateTargetLang: '',
     betaThinkingDisplay: 'replace',
     betaThinkingTrigger: 'auto',
     betaComposerPredict: false,
@@ -7297,8 +7439,31 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   tree = renderTree(React.createElement(panels.Settings));
   assert.ok(findById(tree, 'agy-setting-row-betaThinkingOptions'));
   assert.ok(findById(tree, 'agy-beta-engine-select'));
+  assert.ok(findById(tree, 'agy-beta-target-lang-select'));
   assert.ok(findById(tree, 'agy-beta-display-select'));
   assert.ok(findById(tree, 'agy-beta-trigger-select'));
+  assert.match(collectText(findById(tree, 'agy-beta-target-lang-select')), /跟随界面语言/);
+  findById(tree, 'agy-beta-target-lang-select-en').props.onClick();
+  await new Promise(r => setImmediate(r));
+  tree = renderTree(React.createElement(panels.Settings));
+  assert.equal(opts.betaTranslateTargetLang, 'en');
+  assert.match(collectText(findById(tree, 'agy-beta-target-lang-select')), /English/);
+
+  // Turn ON betaSidebarTitleTranslate -> shares the same target language selector and syncs updates
+  findById(tree, 'agy-setting-betaSidebarTitleTranslate').props.onCheckedChange(true);
+  await new Promise(r => setImmediate(r));
+  tree = renderTree(React.createElement(panels.Settings));
+  assert.ok(findById(tree, 'agy-beta-title-engine-select'));
+  assert.ok(findById(tree, 'agy-beta-title-target-lang-select'));
+  assert.match(collectText(findById(tree, 'agy-beta-title-target-lang-select')), /English/);
+  findById(tree, 'agy-beta-title-target-lang-select-').props.onClick();
+  await new Promise(r => setImmediate(r));
+  tree = renderTree(React.createElement(panels.Settings));
+  assert.equal(opts.betaTranslateTargetLang, '');
+  assert.match(collectText(findById(tree, 'agy-beta-target-lang-select')), /跟随界面语言/);
+  findById(tree, 'agy-setting-betaSidebarTitleTranslate').props.onCheckedChange(false);
+  await new Promise(r => setImmediate(r));
+  tree = renderTree(React.createElement(panels.Settings));
   findById(tree, 'agy-beta-clear-cache').props.onClick();
   await new Promise(r => setImmediate(r));
   tree = renderTree(React.createElement(panels.Settings));
@@ -7342,6 +7507,8 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   const searchInput = findById(tree, 'agy-settings-search');
   for (const [q, expectedId] of [
     ['翻译', 'agy-setting-row-betaThinkingTranslate'],
+    ['目标语言', 'agy-setting-row-betaThinkingTranslate'],
+    ['target language', 'agy-setting-row-betaSidebarTitleTranslate'],
     ['Translation', 'agy-setting-row-betaSidebarTitleTranslate'],
     ['thinking', 'agy-setting-row-betaThinkingTranslate'],
     ['ghost', 'agy-setting-row-betaComposerPredict'],
@@ -8174,8 +8341,8 @@ test('PR #149 cherry-picks: ContextDetails hover-linked segments + 2-color step 
     model: i % 2 === 0 ? 'Gemini 3.1 Pro' : 'Claude Sonnet 4.6',
     timestampMs: baseTs + i * 30_000,
     tps: i === 2 ? 0 : 40 + i * 3,
-    inputTokens: 1000,
-    cacheReadTokens: 9000,
+    inputTokens: i === 17 ? 4000 : 1000,
+    cacheReadTokens: i === 17 ? 6000 : 9000,
     outputTokens: 300
   }));
   const sampleState = {
@@ -8309,12 +8476,17 @@ test('PR #149 cherry-picks: ContextDetails hover-linked segments + 2-color step 
   assert.match(newSeg.props.style.background, /^var\(--/);
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(collectText(ctxTree)), false);
 
-  // 2. SessionStatsDetails: scoped SVG sparkline (capped at 14), theme vars only, interactive hover, full tok/s kept
+  // 2. SessionStatsDetails: scoped SVG dual-line sparkline (speed + cache hit rate, capped at 14), theme vars only, interactive hover, full tok/s kept
   let statsTree = renderSlot('stats', statsDetailsEl);
   const sparkCard = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-throughput-sparkline')[0];
   const sparkSvg = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-svg')[0];
   const avgLine = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-avg-line')[0];
-  assert.ok(sparkCard && sparkSvg && avgLine);
+  const cacheLine = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-cache-line')[0];
+  const sparkLegend = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-legend')[0];
+  assert.ok(sparkCard && sparkSvg && avgLine && cacheLine && sparkLegend);
+  assert.equal(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-cache-axis').length, 0);
+  assert.equal(cacheLine.props.stroke, 'var(--success)');
+  assert.ok(collectText(sparkLegend).includes('速度 (tok/s)') && collectText(sparkLegend).includes('缓存命中率 (%)'));
 
   const grad = findAll(sparkSvg, n => n.type === 'linearGradient')[0];
   const areaPath = findAll(sparkSvg, n => n.type === 'path' && String(n.props?.fill || '').startsWith('url(#'))[0];
@@ -8335,25 +8507,54 @@ test('PR #149 cherry-picks: ContextDetails hover-linked segments + 2-color step 
   assert.ok(statsTextBefore.includes('$0.25'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(statsTextBefore), false);
 
-  // Pointer hover near left edge picks first point of the last-14 slice (request #5, tps = 40 + 4*3 = 52)
+  // Pointer hover near left edge picks first point of the last-14 slice (request #5, tps = 40 + 4*3 = 52, cacheHit = 90%)
   sparkSvg.props.onMouseMove({
     clientX: 10,
     currentTarget: { getBoundingClientRect: () => ({ left: 10, width: 244 }) }
   });
   statsTree = renderSlot('stats', statsDetailsEl);
+  const reqLabel = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-req')[0];
   const readout = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-readout')[0];
+  const cacheReadout = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-cache-readout')[0];
   const meta = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-meta')[0];
-  assert.ok(readout && meta);
+  const cacheDotLeft = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-cache-dot')[0];
+  assert.ok(reqLabel && readout && cacheReadout && meta && cacheDotLeft);
   assert.ok(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-crosshair')[0]);
   assert.ok(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-dot')[0]);
-  assert.equal(collectText(readout), '#5 52 tok/s');
+  assert.equal(collectText(reqLabel), '#5');
+  assert.equal(collectText(readout), '52 tok/s');
+  assert.equal(collectText(cacheReadout), '90%');
   assert.ok(collectText(meta).includes('Gemini 3.1 Pro'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(collectText(statsTree)), false);
+
+  // Pointer hover near right edge picks last point (#18, tps = 91, cacheHit = 60% -> lower cy than 90%)
+  findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-svg')[0].props.onMouseMove({
+    clientX: 254,
+    currentTarget: { getBoundingClientRect: () => ({ left: 10, width: 244 }) }
+  });
+  statsTree = renderSlot('stats', statsDetailsEl);
+  assert.equal(collectText(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-req')[0]), '#18');
+  assert.equal(collectText(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-readout')[0]), '91 tok/s');
+  assert.equal(collectText(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-cache-readout')[0]), '60%');
+  const cacheDotRight = findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-cache-dot')[0];
+  assert.ok(Number(cacheDotRight.props.cy) > Number(cacheDotLeft.props.cy));
 
   // Mouse leave clears crosshair & hover readout
   findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-svg')[0].props.onMouseLeave();
   statsTree = renderSlot('stats', statsDetailsEl);
   assert.equal(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-crosshair').length, 0);
+  assert.equal(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-cache-dot').length, 0);
+
+  // Graceful single-series fallback when requests lack cache hit metrics
+  const noCacheState = {
+    ...sampleState,
+    conversationId: 'conv-nocache',
+    requests: requests.map(r => ({ id: r.id, model: r.model, timestampMs: r.timestampMs, tps: r.tps, outputTokens: r.outputTokens }))
+  };
+  statsTree = renderSlot('stats', { ...statsDetailsEl, props: { data: noCacheState } });
+  assert.ok(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-throughput-sparkline')[0]);
+  assert.equal(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-cache-line').length, 0);
+  assert.equal(findAll(statsTree, n => n.props?.['data-testid'] === 'agy-spark-cache-axis').length, 0);
 
   p.context.__agyPowertools.dispose();
 });
@@ -8804,6 +9005,7 @@ test('v2.18.0 native-ui env exposes External Subagents RPC & navigation helpers 
 
   assert.equal(env.options().externalSubagents, false);
   assert.equal(env.options().externalWorkerTarget, '');
+  assert.equal(env.options().externalWorkerEffort, '');
   assert.equal(env.options().externalCodexEffort, '');
   assert.equal(env.options().externalPermission, 'read-only');
   assert.equal(env.startSiwcLogin, undefined);

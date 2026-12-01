@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="72" height="72" alt="Agy Powertools Logo" />
   <h1>Agy Powertools</h1>
   <p><strong>Native enhancement plugin for Antigravity 2.0</strong></p>
-  <p>12 UI languages, context &amp; usage stats, compact layout, session branching &amp; editing, multi-account switching, no-TUN proxy, multi-device sync, SSH &amp; WSL2 support</p>
+  <p>13 UI languages, context &amp; usage stats, compact layout, session branching &amp; editing, multi-account switching, no-TUN proxy, multi-device sync, SSH &amp; WSL2 support</p>
   <!-- plugin-badges:start -->
   <p>
     <a href="https://github.com/WhiteBr1ck/agy-powertools/releases"><img src="https://img.shields.io/github/v/release/WhiteBr1ck/agy-powertools?label=Release&color=2563eb" height="20" alt="Release" /></a>
@@ -77,13 +77,13 @@
     </td>
   </tr>
   <tr>
-    <th>Categorized Settings &amp; 12 Languages</th>
+    <th>Categorized Settings &amp; 13 Languages</th>
     <th>No-TUN Proxy &amp; Auto-Detect (Off by default)</th>
   </tr>
   <tr>
     <td>
-      <img src="docs/images/card-settings.png" alt="Categorized settings and 12 UI languages" width="100%" />
-      <p>Six categorized tabs with cross-category live search, 12 interface languages, local font and weight controls, compact layout, and user bubble tinting.</p>
+      <img src="docs/images/card-settings.png" alt="Categorized settings and 13 UI languages" width="100%" />
+      <p>Six categorized tabs with cross-category live search, 13 interface languages, local font and weight controls, compact layout, and user bubble tinting.</p>
     </td>
     <td>
       <img src="docs/images/card-proxy.png" alt="No-TUN application proxy with auto-detection" width="100%" />
@@ -96,7 +96,7 @@
   <tr>
     <td colspan="2">
       <img src="docs/images/card-ai-assist.png" alt="Bilingual thinking translation and Tab intent prediction" width="100%" />
-      <p>Translates thinking blocks into your UI language (built-in free translation or custom AI models while keeping code blocks intact), and displays inline Tab follow-up suggestions in idle empty composers.</p>
+      <p>Translates thinking blocks into your chosen target language (follows UI language by default, using built-in free translation or custom AI models while keeping code blocks intact), and displays inline Tab follow-up suggestions in idle empty composers.</p>
     </td>
   </tr>
 </table>
@@ -105,9 +105,9 @@
 
 ## Features
 
-- **12 UI languages**: Supports Simplified/Traditional Chinese, English, French, Japanese, Korean, German, Spanish, Russian, Vietnamese, Brazilian Portuguese, and Turkish across menus, dialogs, settings, and Swarm panels while leaving chat text and code blocks untouched; supports hot-reloading `custom-i18n.json`.
+- **13 UI languages**: Supports Simplified/Traditional Chinese, English, French, Japanese, Korean, German, Spanish, Russian, Vietnamese, Brazilian Portuguese, Turkish, and Thai across menus, dialogs, settings, and Swarm panels while leaving chat text and code blocks untouched; supports hot-reloading `custom-i18n.json`.
 - **Context, speed, and dual-ring quota**: Adds a context usage ring (category breakdown, step cache reuse, compaction count, and Orchestrator per-model bars), a speed dial (14-request throughput sparkline, TTFT, and estimated session cost), and an optional concentric `5h + Weekly` quota indicator next to the composer, with muted-gray and icon-only styles.
-- **Local usage dashboard and multi-device sync**: Adds a `Powertools` sidebar page (and optional titlebar quick popover) combining Desktop and `agy` CLI usage (with source filters and an independent merge toggle), with a 53-week heatmap, compaction accounting, short-interval cache drop flags, one-click error copy, USD/CNY live exchange rates, and optional shared-folder or SSH multi-device aggregation (never syncing chat bodies).
+- **Local usage dashboard and multi-device sync**: Adds a `Powertools` sidebar page (and optional titlebar quick popover) combining Desktop and `agy` CLI usage (with source filters and an independent merge toggle), with a 53-week heatmap, compaction accounting, short-interval cache drop flags, one-click error copy, 16 global display currencies with live exchange rates, and optional shared-folder or SSH multi-device aggregation (never syncing chat bodies).
 - **Compact layout, stage updates, and full-text search**: Tightens line height and spacing while keeping your client font size; reports short progress updates during multi-step tool runs and folds them into the top duration header when finished; extends the native search picker to match message bodies, code blocks, and commands.
 - **Session branching, inline editing, and input helpers**: Fork a new chat from any reply or menu with full history preserved (including subagent sessions); edit sent messages in place via the native composer; supports auto-attaching long pasted text as `.txt` (off by default), offline Office preview for `.xlsx`, `.csv`, `.tsv`, and `.docx` (off by default), converting dropped or pasted local files over 20 MB to native file mentions, folder-drop project creation, and a dynamic file context menu with **Open with >** (`#L:C` jump).
 - **Overview progress and taskbar unread badges**: Parses native step checklists in Overview with a 3D particle orb, 20-dot progress bar, collapsible quotas, narrow-window pinning, and single-line subagent stats; shows `(N)` unread counts in the window title when background chats finish.
@@ -188,7 +188,7 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 | Setting | Default | Description |
 | --- | --- | --- |
 | Enable Powertools | On | Master switch; pauses all UI enhancements while keeping saved settings |
-| Language | System locale | Choose from 12 interface languages |
+| Language | System locale | Choose from 13 interface languages |
 | Local font and weight | Client defaults | Search local fonts and set independent font weight (built-in terminal keeps client font) |
 | Compact layout | On | Tightens line height (`1.4`), block spacing, and tool rows while keeping client font size |
 | Tint user message bubbles | Off | Adds tint and border to user bubbles (Accent, 5 presets, custom color, `10%-100%` blend slider) |
@@ -199,6 +199,7 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 
 | Setting | Default | Description |
 | --- | --- | --- |
+| Animation frame rate | Match display | Optionally cap status indicators, the 3D orb, and task trail pulses at 15, 24, 30, 45, or 60 FPS in both local and SSH windows on macOS |
 | Working composer border beam | Off | WebGL border beam while working with 6 palettes, `0.25x - 2.0x` speed slider, and live preview |
 | Composer quota halo | Off | Draws remaining quota around the composer card (selectable window and semantic/monochrome tone) |
 | Sidebar running border beam | Off | Bottom sweep, Inner pulse, or Outer pulse on active sidebar chats (amber on approval wait) |
@@ -213,7 +214,7 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| Cost basis / Token unit / Currency | Standard / `K/M/B` / `USD` | Switch standard/promo rates, international/Chinese units, and USD/CNY with live exchange rates |
+| Cost basis / Token unit / Currency | Standard / `K/M/B` / `USD` | Switch standard/promo rates, international/Chinese units, and 16 global display currencies (USD, CNY, HKD, TWD, EUR, GBP, JPY, KRW, THB, and more) with live exchange rates |
 | Merge Antigravity CLI usage | On | Merges desktop and `agy` CLI usage with `App` / `CLI` source filters, recalculating quota checkpoints on toggle |
 | Context ring / Speed & statistics | On | Context breakdown ring and speed dial (with throughput sparkline), supporting muted and icon-only modes |
 | Composer quota indicator | Off | Displays active model quota beside the context ring (`Auto`, `5h`, `Weekly`, or concentric `5h + Weekly`) |
@@ -226,6 +227,7 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 | Branching / Edit / File menu / SSH paste | On | Native fork, inline edit, dynamic Open With file menu (`#L:C`), and `ssh` command paste parsing |
 | Auto-attach long pasted text | Off | Converts plain-text pastes above threshold (`1K-8K` chars) into private `.txt` attachments |
 | Office preview (Beta) | Off | Offline `.xlsx`, `.csv`, `.tsv`, and `.docx` preview in native file tabs and Sidecar (search, pagination, sheets, outline, and excerpt attach) |
+| Local HTML preview in built-in browser (Beta) | Off | Enable it in Conversation & Input. Open local `.html` and `.htm` files from the HTML toolbar button, the file context menu, or by entering a full path or `file://` URL in the address bar. Each preview uses a random loopback token and can load resources from the file's directory and its subdirectories. Available in local windows. |
 | Drop folders onto sidebar | On | Drag local folders onto the sidebar to create or open projects (optional auto-pin) |
 
 ### Accounts & Proxy
@@ -249,8 +251,8 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| Thinking translation | Off | Translates thinking blocks via built-in free engine or custom AI model (translated-only or bilingual, optional step summary translation) |
-| Auto-translate new conversation titles | Off | Translates auto-generated non-target-language titles of new conversations without touching history or user edits |
+| Thinking translation | Off | Translates thinking blocks into a selectable target language (follows UI language by default) via built-in free engine or custom AI model (translated-only or bilingual, optional step summary translation) |
+| Auto-translate new conversation titles | Off | Translates auto-generated non-target-language titles of new conversations into the target language (follows UI language by default) without touching history or user edits |
 | Composer intent prediction | Off | Shows inline `Tab` follow-up suggestions in idle empty composers (requires a custom AI model) |
 | Composer prompt enhancer (Beta) | Off | `Alt+Shift+E` draft rewrite using existing custom providers with workspace rule context and one-click restore |
 | Subagents (Powertools) | Off | Delegates local repository tasks via official MCP to local OpenAI Codex or custom providers with per-session isolation, selection quote chips, collapsible tool groups, 4-protocol SSE streaming, and auto-compaction |
@@ -270,7 +272,29 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 
 ---
 
+## Community Extensions
+
+The extensions listed below are maintained and distributed independently by community authors and are not bundled with official Powertools releases. They coexist with Powertools through documented boundaries (such as marking injected DOM roots with `data-agy-ext-root`); installation, compatibility, and issue tracking belong to each project's repository. Review third-party code and risks before installing.
+
+- **[agy-supplier-models](https://github.com/holoiallo/agy-supplier-models)** (by [`@holoiallo`](https://github.com/holoiallo), [Releases](https://github.com/holoiallo/agy-supplier-models/releases)): Standalone companion plugin that reuses Powertools custom provider configurations to surface third-party models in the native model selector for direct main-chat use, tool calling, and mixed-model workflows.
+
+---
+
 ## Changelog
+
+### v2.20.0-beta.4
+
+**Features (Beta Pre-release)**
+- `subagent` Upgrade the subagent `Execution model` picker to a 3-column provider / model / thinking-level selector supporting 4-protocol reasoning levels (`OpenAI` / `Responses` / `Anthropic` / `Gemini`) for custom provider models, reading API capability metadata first and falling back to model-family level filtering when metadata is absent (#228, thanks @huangjinbo)
+- `browser` Add a default-off `Local HTML preview in built-in browser (Beta)` toggle under Conversation & Input, providing entry points beside the built-in browser address bar, in `.html` file context menus, and via local paths entered in the address bar, serving local HTML and same-directory assets over a 128-bit random-token loopback route (#233, thanks @meruchan0623)
+- `stats` Add a per-request cache hit rate curve (`0%–100%`) and bottom dual-legend readouts to the speed dial sparkline, prevent long model names from overlapping request numbers, and fall back automatically to a single throughput curve when no cache data is present (PR #230, thanks @qimengdunjia)
+- `translate` Add a shared `Target language` option (default `Follow UI language`) for thinking translation and automatic new-conversation title translation, allowing an independent target language with isolated translation caches (PR #221, thanks @Aegisir)
+- `motion` Add a macOS `Animation frame rate` cap option under Glow & Motion (default `Match display`, selectable `15` / `24` / `30` / `45` / `60 FPS`) that uniformly throttles status animations and the 3D progress orb to reduce GPU usage on high-refresh displays (PR #226, thanks @F1yingWhite)
+
+**Improvements & Compatibility**
+- `chat` Absorb PR #219 improvements: switch main-chat thinking-block and MCP card auto-collapse to non-bubbling React `onClick` handlers and pause DOM scanning while visible popovers are open; add a `Collapse timing` sub-option under MCP auto-collapse (default `Collapse when finished`, optional `Collapse immediately`, always preserving waiting, errored, and manually expanded cards; thanks @soaringmz)
+- `compat` Ignore `[data-agy-ext-root]` nodes uniformly across core MutationObservers and DOM scanners (`native-ui` / `native-beta-ai` / `native-i18n`, plus `[translate="no"]` in i18n) so community companion extensions coexist safely (thanks @holoiallo)
+- Includes all stable changes from `v2.19.5` (Thai language and 16 global display currencies PR #232, conservative background quota sync #231, and unified settings typography and font weights #225)
 
 ### v2.20.0-beta.3
 
@@ -298,6 +322,16 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 **Features (Beta Pre-release)**
 - `custom-css` Introduce a unified single-layer Custom CSS Theme Manager with built-in `Default`, `Warm paper`, and `Morandi mineral` presets (inspired by PR #204, thanks @ningyanhui), custom theme create/delete (`+ New` / `Delete`), isolated per-theme `.css` files with automatic legacy `custom.css` migration, one-click `Reset preset`, and `Copy Agent prompt` for AI-assisted styling without proprietary font overrides or DOM conflicts
 - `i18n` Complete 12-language localization and Traditional Chinese parity for the single-layer Custom CSS theme controls
+
+### v2.19.5
+
+**Features**
+- `i18n` Add Thai (`ไทย`, 13th UI language) covering native menus, settings, countdowns, and thinking-translation skip detection (PR #232, thanks @EEMEEMMEEx)
+- `pricing` Expand live exchange-rate display to 16 global currencies (`USD`, `CNY`, `HKD`, `TWD`, `EUR`, `GBP`, `JPY`, `KRW`, `THB`, `SGD`, `CAD`, `AUD`, `BRL`, `TRY`, `VND`, `RUB`), with automatic zero-decimal formatting for `JPY`/`KRW`/`VND` and backward compatibility with legacy `fx-rate.json` caches (extended from PR #232, thanks @EEMEEMMEEx)
+
+**Bug Fixes**
+- `quota` Tighten background quota sync policy: periodic polling, post-turn sync, and normal Overview opens now read only the client `language_server` local cache instead of triggering `forceRefresh: true` automatically in the background; stop background polling when quota indicators and auto-switch are off and the panel is closed; add a 30-second cooldown to manual refresh and a 5-minute cooldown to exhausted auto-switch verification (#231, thanks @xCube007)
+- `ui` Unify font size, weight, and line-height hierarchy across settings primary rows, sub-drawer titles, slider labels, and descriptions so sub-item labels no longer appear bolder than parent rows or cramped on macOS and other platforms (#225, thanks @inkcoalw-arch)
 
 ### v2.19.4
 

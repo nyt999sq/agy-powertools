@@ -224,6 +224,20 @@ Cada ajuste se aplica al instante en **Powertools -> Configuración** y se guard
 
 ## Registro de cambios
 
+### v2.20.0-beta.4
+
+**Novedades (Versión preliminar Beta)**
+- `subagent` Actualiza el selector `Modelo de ejecución` de subagentes a un panel de tres columnas para proveedor / modelo / nivel de pensamiento, admitiendo la configuración del nivel de pensamiento para modelos de proveedores personalizados en los cuatro protocolos (OpenAI / Responses / Anthropic / Gemini); lee primero los metadatos de capacidad de la API y filtra los niveles disponibles por familia de modelo cuando faltan (#228, gracias a @huangjinbo)
+- `browser` Añade en Mejoras de conversación y entrada el interruptor desactivado por defecto `Vista previa de HTML local en el navegador integrado (Beta)`, con accesos junto a la barra de direcciones del navegador integrado, en el menú contextual de archivos `.html` y al confirmar una ruta local en la barra de direcciones, sirviendo archivos HTML locales y recursos del mismo directorio mediante una ruta de bucle local protegida por un token aleatorio de 128 bits (#233, gracias a @meruchan0623)
+- `stats` Añade al gráfico de líneas del velocímetro una curva de tasa de acierto de caché por solicitud (0%–100%) y lecturas de doble leyenda en la parte inferior; los nombres largos de modelos ya no tapan la numeración y, cuando no hay datos de caché, el gráfico vuelve automáticamente a una sola curva (PR #230, gracias a @qimengdunjia)
+- `translate` Añade la opción compartida `Idioma de destino` (por defecto `Seguir idioma de la interfaz`) para la traducción del razonamiento y la traducción automática de títulos de nuevas conversaciones, permitiendo elegir un idioma de destino independiente con cachés aisladas (PR #221, gracias a @Aegisir)
+- `motion` Añade en macOS, dentro de Brillo y animaciones, la opción de límite `Frecuencia de cuadros de las animaciones` (por defecto `Seguir la pantalla`, con valores de 15 / 24 / 30 / 45 / 60 FPS) que regula de forma uniforme las animaciones de estado y la esfera 3D de progreso para reducir el uso de GPU en pantallas de alta frecuencia (PR #226, gracias a @F1yingWhite)
+
+**Mejoras y compatibilidad**
+- `chat` Incorpora mejoras de PR #219: el plegado automático de bloques de pensamiento del chat principal y de tarjetas MCP pasa a usar controladores React `onClick` sin propagación y pausa el escaneo mientras haya paneles flotantes visibles abiertos; añade la subopción `Momento de contracción` bajo el plegado automático de MCP (por defecto `Contraer al finalizar`, opcional `Contraer de inmediato`, protegiendo siempre tarjetas en espera de confirmación, con error o expandidas manualmente; gracias a @soaringmz)
+- `compat` Ignora de forma uniforme los nodos `[data-agy-ext-root]` en los MutationObserver y escáneres del DOM principales (`native-ui` / `native-beta-ai` / `native-i18n`, además de `[translate="no"]` en i18n) para garantizar la coexistencia segura de extensiones complementarias de la comunidad (gracias a @holoiallo)
+- Incluye todos los cambios estables de `v2.19.5` (tailandés y 16 divisas globales PR #232, sincronización conservadora de cuota en segundo plano #231 y tipografía y grosores unificados en la página de configuración #225)
+
 ### v2.20.0-beta.3
 
 **Novedades (Versión preliminar Beta)**
@@ -244,6 +258,16 @@ Cada ajuste se aplica al instante en **Powertools -> Configuración** y se guard
 
 **Correcciones**
 - Incluye todas las correcciones de `v2.19.3` (`sync --disable` y serialización de instantáneas #180, seguimiento de cuota de modelos sin precio #182, y `waitMs: 0`/`async: true` más protección ante `cwd` omitido en subagentes #183)
+
+### v2.19.5
+
+**Novedades**
+- `i18n` Añade tailandés (`ไทย`, 13.er idioma de la interfaz), cubriendo menús nativos, página de configuración, cuentas regresivas y detección de omisión en la traducción del razonamiento (PR #232, gracias a @EEMEEMMEEx)
+- `pricing` Amplía la visualización de tipos de cambio en tiempo real a 16 divisas globales (`USD`, `CNY`, `HKD`, `TWD`, `EUR`, `GBP`, `JPY`, `KRW`, `THB`, `SGD`, `CAD`, `AUD`, `BRL`, `TRY`, `VND`, `RUB`), con formato automático sin decimales para `JPY`/`KRW`/`VND` y compatibilidad con cachés `fx-rate.json` anteriores (ampliado a partir de PR #232, gracias a @EEMEEMMEEx)
+
+**Correcciones**
+- `quota` Restringe la política de sincronización de cuota en segundo plano: el sondeo periódico, la sincronización al finalizar cada turno y la apertura normal de Resumen ahora leen únicamente la caché local del `language_server` del cliente sin activar automáticamente `forceRefresh: true` en segundo plano; detiene el sondeo en segundo plano cuando los indicadores de cuota y el cambio automático de cuenta están desactivados y el panel está cerrado; añade un enfriamiento de 30 segundos para la actualización manual y de 5 minutos para la verificación del cambio automático al agotarse la cuota (#231, gracias a @xCube007)
+- `ui` Unifica la jerarquía de tamaño de fuente, grosor e interlineado entre filas principales de configuración, títulos de subpaneles, etiquetas de controles deslizantes y descripciones, evitando que las etiquetas secundarias se vean más gruesas que las filas principales o apretadas en macOS y otras plataformas (#225, gracias a @inkcoalw-arch)
 
 ### v2.19.4
 

@@ -10,6 +10,7 @@ import { createExchangeRateStore } from '../../lib/pricing.mjs';
 import { configureLaunchers, createColdStartRelaunchCoordinator, isRemoteSshEnvironment, manualLaunchCommand, maybePromptPostUpdateRelaunch, recordDebugPortReady, recordProxyReady, resetProxyAutoRelaunchCircuit, scheduleRelaunchWithDebugPort, verifyRelaunchStarted } from '../../lib/launcher.mjs';
 import { checkProxyPortOpen, inspectProxyRuntime } from '../../lib/proxy.mjs';
 import { startSidecarWebUi } from '../../lib/sidecar-ui.mjs';
+import { createLocalHtmlPreviewStore } from '../../lib/local-html-preview.mjs';
 import { checkForUpdates } from '../../lib/updates.mjs';
 import { startUpdate, updateStatus } from '../../lib/update-manager.mjs';
 
@@ -29,8 +30,15 @@ if (isDirectRun) {
   const paths = installationPaths();
   const settings = createSettingsStore(paths.data);
   const fxStore = createExchangeRateStore(paths.data, { home: paths.home, env: process.env });
-  if (settings.get().currency === 'CNY') void fxStore.refresh().catch(() => {});
+  const initCurrency = settings.get().currency;
+  if (initCurrency && initCurrency !== 'USD') void fxStore.refresh({ currency: initCurrency }).catch(() => {});
   const remoteSsh = isRemoteSshEnvironment();
+  const localHtmlPreview = createLocalHtmlPreviewStore();
+  const isLocalHtmlPreviewEnabled = () => {
+    const current = settings.get();
+    return !remoteSsh && current.enabled === true && current.localHtmlPreview === true;
+  };
+  let sidecarOrigin = '';
   let missingPortPolls = 0, shortcutsHealed = false, everConnectedDebugPort = false;
   const relaunchCoordinator = createColdStartRelaunchCoordinator({
     dataDir: paths.data,
@@ -89,6 +97,9 @@ if (isDirectRun) {
   }
   const stop = startNativeIntegration({
     parseSessionData,
+    settings,
+    localHtmlPreview,
+    getSidecarOrigin: () => sidecarOrigin,
     dataDir: paths.data,
     fxStore,
     home: paths.home,
@@ -179,10 +190,11 @@ if (isDirectRun) {
         nextPatch.betaSidebarTitleTranslateSince = Date.now();
       }
       const next = settings.set(nextPatch);
+      if (!next.enabled || !next.localHtmlPreview) localHtmlPreview.clear();
       if (prev.betaThinkingTranslate && !next.betaThinkingTranslate) stop.purgeTranslateCache?.();
       if ((prev.officePreview && !next.officePreview) || (prev.enabled && !next.enabled)) stop.disposeOfficePreview?.();
       stop.syncTitleRenamer?.();
-      if (next.currency === 'CNY') void fxStore.refresh().catch(() => {});
+      if (next.currency && next.currency !== 'USD') void fxStore.refresh({ currency: next.currency }).catch(() => {});
       return next;
     },
     onCheckUpdate: () => {
@@ -191,9 +203,11 @@ if (isDirectRun) {
     },
     onInstallUpdate: ({ version: expectedVersion } = {}) => startUpdate({ currentVersion: version, expectedVersion, channel: settings.get().updateChannel, home: paths.home }),
     onUpdateStatus: () => updateStatus(paths.home, version),
+    handleLocalHtmlPreviewRequest: (req, res) => localHtmlPreview.handleRequest(req, res, isLocalHtmlPreviewEnabled),
     getAllowedWorkspaceRoots: () => remoteSsh ? [] : stop.getAllowedWorkspaceRoots(),
     isOfficePreviewEnabled: () => !remoteSsh && Boolean(settings.get().enabled && settings.get().officePreview)
   }).catch(() => async () => {});
+  sidecarOrigin = closeWebUi.origin || '';
   const close = await serveRuntime({ directory: join(paths.data, 'runtime'), version, stop, health: stop.health });
   for (const event of ['SIGINT', 'SIGTERM']) process.on(event, async () => { await stop(); await closeWebUi(); await close(); process.exit(0); });
 }

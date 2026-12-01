@@ -242,6 +242,8 @@ test('createSshHostAccountsManager manages isolated per-host SSH accounts with e
     });
     assert.equal(betaConfirm.canRecordQuota, true);
     assert.equal(betaConfirm.confirmedQuotaEmail, 'beta@example.com');
+    assert.equal(betaConfirm.switchPending, undefined);
+    assert.equal(betaConfirm.manualSwitchConfirmed, undefined);
 
     // 5. Switch back to alpha@example.com -> stops LS 5202 and atomically restores alpha envelope from local vault
     const alphaAcct = betaConfirm.accounts.find(a => a.email === 'alpha@example.com');
@@ -249,6 +251,7 @@ test('createSshHostAccountsManager manages isolated per-host SSH accounts with e
     const switched = await mgr.switchAccount('myserver', alphaAcct.id);
     assert.equal(switched.ok, true);
     assert.equal(switched.sshReconnectRequired, true);
+    assert.equal(switched.switchPending, true);
     assert.deepEqual(switched.stoppedLsPids, [5202]);
     assert.equal(remote.hostState.get('myserver').current.email, 'alpha@example.com');
 
@@ -260,6 +263,7 @@ test('createSshHostAccountsManager manages isolated per-host SSH accounts with e
     const wrongAfterSwitch = await mgr.syncActive('myserver', { email: 'beta@example.com', groups: [] }, { windowStartedAtMs: clock + 1 });
     assert.equal(wrongAfterSwitch.switchMismatch?.expectedEmail, 'alpha@example.com');
     assert.equal(wrongAfterSwitch.switchMismatch?.actualEmail, 'beta@example.com');
+    assert.equal(wrongAfterSwitch.manualSwitchConfirmed, undefined);
     assert.equal(wrongAfterSwitch.accounts.find(a => a.id === alphaAcct.id).hasCredential, false);
 
     // 6. Rename, disable, reorder, remove (deletes local vault slot)

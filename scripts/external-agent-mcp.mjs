@@ -100,7 +100,7 @@ export const TOOLS = [
         },
         reasoningEffort: {
           type: 'string',
-          description: 'Optional reasoning effort override for Native Codex targets (must match a supported effort for the selected Codex model, e.g. none, minimal, low, medium, high, xhigh, max, ultra).'
+          description: 'Optional thinking/reasoning effort override for Native Codex or Custom Provider targets (e.g. none, low, medium, high, xhigh; Codex models also honor their declared supportedReasoningEfforts).'
         },
         timeoutMs: {
           type: 'integer',
@@ -144,7 +144,7 @@ export const TOOLS = [
         },
         reasoningEffort: {
           type: 'string',
-          description: 'Optional reasoning effort override for Native Codex targets (e.g. none, minimal, low, medium, high, xhigh, max, ultra).'
+          description: 'Optional thinking/reasoning effort override for Native Codex or Custom Provider targets (e.g. none, low, medium, high, xhigh; Codex models also honor their declared supportedReasoningEfforts).'
         },
         maxSteps: {
           type: 'integer',
@@ -281,6 +281,7 @@ function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
 
   const parentConversationId = normalizeConversationId(session?.parentConversationId || worker?.parentConversationId || '');
 
+  const diskEffort = session?.reasoningEffort || worker?.reasoningEffort || '';
   return {
     ok,
     backend,
@@ -289,9 +290,9 @@ function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
     ...(backend === 'codex' ? {
       codexSource: session?.codexSource || worker?.codexSource || '',
       codexThreadId: session?.codexThreadId || worker?.codexThreadId || '',
-      reasoningEffort: session?.reasoningEffort || worker?.reasoningEffort || '',
+      reasoningEffort: diskEffort,
       resumeCommand: session?.resumeCommand || worker?.resumeCommand || ''
-    } : {}),
+    } : (diskEffort ? { reasoningEffort: diskEffort } : {})),
     target: session?.target || worker?.target || '',
     providerName: session?.providerName || worker?.providerName || '',
     model: session?.model || worker?.model || '',

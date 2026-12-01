@@ -229,6 +229,20 @@ Mọi thiết lập áp dụng trực tiếp trong **Powertools -> Cài đặt**
 <a id="lich-su-phien-ban"></a>
 ## Lịch sử phiên bản
 
+### v2.20.0-beta.4
+
+**Tính năng mới (Bản phát hành trước Beta)**
+- `subagent` Nâng cấp mục `Mô hình thực thi` của tác nhân phụ thành bộ chọn 3 cột nhà cung cấp / mô hình / mức độ suy luận, hỗ trợ cấu hình mức độ suy luận cho mô hình nhà cung cấp tùy chỉnh trên cả bốn giao thức (OpenAI / Responses / Anthropic / Gemini), ưu tiên đọc siêu dữ liệu khả năng từ API và lọc các mức khả dụng theo họ mô hình khi thiếu siêu dữ liệu (#228, cảm ơn @huangjinbo)
+- `browser` Bổ sung công tắc mặc định tắt `Xem trước HTML cục bộ trong trình duyệt tích hợp (Beta)` trong mục Tăng cường hội thoại và nhập liệu, cung cấp lối vào cạnh thanh địa chỉ trình duyệt tích hợp, trong menu chuột phải tệp `.html` và khi nhập đường dẫn cục bộ rồi nhấn Enter trên thanh địa chỉ, xem trước an toàn tệp HTML cục bộ và tài nguyên cùng thư mục qua tuyến loopback được bảo vệ bằng mã thông báo ngẫu nhiên 128-bit (#233, cảm ơn @meruchan0623)
+- `stats` Bổ sung đường cong tỷ lệ trúng cache theo từng yêu cầu (0%–100%) cùng cặp chú giải chỉ số phía dưới cho biểu đồ đường tốc độ; tên mô hình dài không còn che số thứ tự và tự động quay về một đường duy nhất khi không có dữ liệu cache (PR #230, cảm ơn @qimengdunjia)
+- `translate` Bổ sung tùy chọn `Ngôn ngữ đích` dùng chung (mặc định `Theo ngôn ngữ giao diện`) cho tính năng dịch quá trình suy nghĩ và tự động dịch tiêu đề cuộc trò chuyện mới, cho phép chọn riêng ngôn ngữ đích với bộ nhớ đệm tách biệt độc lập (PR #221, cảm ơn @Aegisir)
+- `motion` Bổ sung trên macOS tùy chọn giới hạn `Tốc độ khung hình của hiệu ứng` (mặc định `Theo màn hình`, chọn 15 / 24 / 30 / 45 / 60 FPS) trong mục Hiệu ứng ánh sáng và chuyển động, đồng bộ tiết lưu hoạt ảnh trạng thái và quả cầu tiến độ 3D để giảm tải GPU trên màn hình tần số quét cao (PR #226, cảm ơn @F1yingWhite)
+
+**Cải tiến & Tương thích**
+- `chat` Tiếp nhận cải tiến từ PR #219: chuyển cơ chế tự động thu gọn khối suy nghĩ cuộc trò chuyện chính và thẻ MCP sang trình xử lý React `onClick` không nổi bọt, đồng thời tạm dừng quét khi có lớp nổi hiển thị đang mở; bổ sung tùy chọn phụ `Thời điểm thu gọn` bên dưới mục tự động thu gọn MCP (mặc định `Tự động thu gọn khi hoàn tất`, tùy chọn `Thu gọn ngay mặc định`, luôn bảo vệ thẻ đang chờ xác nhận, gặp lỗi hoặc được mở rộng thủ công; cảm ơn @soaringmz)
+- `compat` Bỏ qua đồng nhất các nút `[data-agy-ext-root]` trong các MutationObserver và bộ quét DOM cốt lõi (`native-ui` / `native-beta-ai` / `native-i18n`, cùng `[translate="no"]` trong i18n) để các tiện ích đồng hành của cộng đồng cùng tồn tại an toàn (cảm ơn @holoiallo)
+- Bao gồm toàn bộ thay đổi ổn định từ `v2.19.5` (tiếng Thái và 16 đơn vị tiền tệ toàn cầu PR #232, đồng bộ hạn mức nền thận trọng #231, cùng thống nhất kiểu chữ và độ đậm trang cài đặt #225)
+
 ### v2.20.0-beta.3
 
 **Tính năng mới (Bản phát hành trước Beta)**
@@ -249,6 +263,16 @@ Mọi thiết lập áp dụng trực tiếp trong **Powertools -> Cài đặt**
 
 **Sửa lỗi**
 - Bao gồm toàn bộ bản sửa lỗi từ `v2.19.3` (`sync --disable` & tuần tự hóa bản chụp #180, theo dõi hạn mức mô hình chưa có giá #182, và `waitMs: 0`/`async: true` cùng bảo vệ khi lược bỏ `cwd` cho tác nhân phụ #183)
+
+### v2.19.5
+
+**Tính năng mới**
+- `i18n` Bổ sung tiếng Thái (`ไทย`, ngôn ngữ giao diện thứ 13), bao phủ menu gốc, trang cài đặt, bộ đếm ngược và phát hiện bỏ qua dịch suy nghĩ (PR #232, cảm ơn @EEMEEMMEEx)
+- `pricing` Mở rộng hiển thị tỷ giá trực tiếp lên 16 đơn vị tiền tệ phổ biến toàn cầu (`USD`, `CNY`, `HKD`, `TWD`, `EUR`, `GBP`, `JPY`, `KRW`, `THB`, `SGD`, `CAD`, `AUD`, `BRL`, `TRY`, `VND`, `RUB`), tự động định dạng không chữ số thập phân cho `JPY`/`KRW`/`VND` và tương thích ngược với bộ nhớ đệm `fx-rate.json` cũ (mở rộng dựa trên PR #232, cảm ơn @EEMEEMMEEx)
+
+**Sửa lỗi**
+- `quota` Siết chặt chính sách đồng bộ hạn mức nền: thăm dò định kỳ trong nền, đồng bộ sau mỗi lượt hội thoại và mở trang Tổng quan thông thường giờ chỉ đọc bộ nhớ đệm cục bộ của `language_server` phía máy khách, không tự động kích hoạt `forceRefresh: true` trong nền; dừng thăm dò nền khi tắt các hiển thị hạn mức và tự động đổi tài khoản đồng thời bảng đang đóng; bổ sung thời gian chờ 30 giây cho làm mới thủ công và 5 phút cho bước xác minh tự động đổi tài khoản khi cạn hạn mức (#231, cảm ơn @xCube007)
+- `ui` Thống nhất hệ thống cỡ chữ, độ đậm và khoảng cách dòng giữa các hàng chính của trang cài đặt với tiêu đề ngăn con, nhãn thanh trượt và văn bản mô tả, tránh tình trạng nhãn mục con trông đậm hơn hàng cha hoặc bố cục chật chội trên macOS và các nền tảng khác (#225, cảm ơn @inkcoalw-arch)
 
 ### v2.19.4
 

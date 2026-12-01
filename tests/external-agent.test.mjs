@@ -296,6 +296,7 @@ test('Direct-API worker gates disabled setting, executes parallel read-only tool
       externalSubagents: false,
       externalWorkerTarget: '',
       externalPermission: 'read-only',
+      externalWorkerEffort: '',
       externalCodexEffort: ''
     });
 
@@ -3431,6 +3432,112 @@ test('Direct worker actually retries a terminated response with UND_ERR_SOCKET',
   assert.equal(calls, 2);
   assert.equal(result.ok, true, result.error);
   assert.equal(result.text, 'Recovered after socket interruption');
+});
+
+test('Issue #228: Direct-API subagents honor externalWorkerEffort across ask, runWorker, continueWorker, listWorkers, and persist reasoningEffort cleanly', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ext-worker-effort-'));
+  const cwd = join(dir, 'ws');
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const providerStore = {
+    list: () => [{ id: 'prov_ds', name: 'DeepSeek', protocol: 'openai', baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-ds', models: ['deepseek-r1'] }],
+    resolveModel: ref => ({
+      ok: true,
+      provider: { id: 'prov_ds', name: 'DeepSeek', protocol: 'openai' },
+      protocol: 'openai',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-ds',
+      model: ref.split('::')[1]
+    }),
+    resolveModelAsync: async ref => providerStore.resolveModel(ref)
+  };
+
+  // Legacy Codex-only externalCodexEffort does NOT leak onto a custom provider target
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_ds::deepseek-r1',
+    externalPermission: 'read-only',
+    externalCodexEffort: 'ultra'
+  }));
+  const noLeak = readExternalSubagentSettings(dir);
+  assert.equal(noLeak.externalWorkerEffort, '');
+  assert.equal(noLeak.externalCodexEffort, 'ultra');
+
+  // Legacy Codex target inherits externalCodexEffort when externalWorkerEffort is absent
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalWorkerTarget: 'codex::default',
+    externalPermission: 'read-only',
+    externalCodexEffort: 'high'
+  }));
+  assert.equal(readExternalSubagentSettings(dir).externalWorkerEffort, 'high');
+
+  // Custom provider with externalWorkerEffort: 'high'
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_ds::deepseek-r1',
+    externalPermission: 'read-only',
+    externalWorkerEffort: 'high'
+  }));
+
+  const receivedCalls = [];
+  const service = createExternalAgentService({
+    dataDir: dir,
+    providerStore,
+    listCodexModelsFn: async () => ({ available: false, models: [], path: '', version: '', source: '', fromPath: false, hasCodexHome: false, defaultModel: '', defaultEffort: '' }),
+    completeAgentTurnFn: async req => {
+      receivedCalls.push(req);
+      return { ok: true, text: `done:${req.reasoningEffort || 'default'}`, thinking: '', toolCalls: [], usage: { inputTokens: 10, outputTokens: 5 } };
+    }
+  });
+
+  // listWorkers reports configured reasoningEffort for custom provider
+  const listed = await service.listWorkers();
+  assert.equal(listed.configured.backend, 'api');
+  assert.equal(listed.configured.reasoningEffort, 'high');
+
+  // ask forwards externalWorkerEffort and supports explicit override
+  const askDefault = await service.ask({ prompt: 'Quick check' });
+  assert.equal(askDefault.ok, true, askDefault.error);
+  assert.equal(askDefault.reasoningEffort, 'high');
+  assert.equal(receivedCalls.at(-1).reasoningEffort, 'high');
+
+  const askOverride = await service.ask({ prompt: 'No thinking', reasoningEffort: 'none' });
+  assert.equal(askOverride.ok, true, askOverride.error);
+  assert.equal(askOverride.reasoningEffort, 'none');
+  assert.equal(receivedCalls.at(-1).reasoningEffort, 'none');
+
+  // runWorker forwards externalWorkerEffort, persists it in session & status, and continueWorker preserves it
+  const runRes = await service.runWorker({ prompt: 'Inspect files', cwd, permission: 'read-only' });
+  assert.equal(runRes.ok, true, runRes.error);
+  assert.equal(runRes.reasoningEffort, 'high');
+  assert.equal(receivedCalls.at(-1).reasoningEffort, 'high');
+
+  const detail = service.getSessionDetail({ sessionId: runRes.sessionId }).session;
+  assert.equal(detail.reasoningEffort, 'high');
+
+  const contRes = await service.continueWorker({ sessionId: runRes.sessionId, prompt: 'Follow up', cwd });
+  assert.equal(contRes.ok, true, contRes.error);
+  assert.equal(contRes.reasoningEffort, 'high');
+  assert.equal(receivedCalls.at(-1).reasoningEffort, 'high');
+
+  // Explicit invalid reasoningEffort fails cleanly
+  const badRes = await service.runWorker({ prompt: 'Bad', cwd, reasoningEffort: 'high;rm' });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.code, 'invalid-reasoning-effort');
+
+  // When externalWorkerEffort is '', reasoningEffort is NOT passed to completeAgentTurn
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+    externalSubagents: true,
+    externalWorkerTarget: 'prov_ds::deepseek-r1',
+    externalPermission: 'read-only',
+    externalWorkerEffort: ''
+  }));
+  const defaultRun = await service.runWorker({ prompt: 'Default effort run', cwd });
+  assert.equal(defaultRun.ok, true, defaultRun.error);
+  assert.equal(Object.hasOwn(receivedCalls.at(-1), 'reasoningEffort'), false);
+  assert.equal(Object.hasOwn(defaultRun, 'reasoningEffort'), false);
 });
 
 test('forkWorker supports Codex thread/fork and Direct-API deep-clone, enforces mutual exclusion, and blocks ephemeral continue/fork', async t => {

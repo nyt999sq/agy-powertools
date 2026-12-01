@@ -316,11 +316,13 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
   const panels = context.__agyPanels({
     version: '2.15.0',
     platform: hooks.platform || '',
+    motion: hooks.motion,
     bindings: hooks.bindings || undefined,
     t: v => v,
     defaults: currentOpts,
     options: () => currentOpts,
     fxRate: () => (typeof hooks.fxRate === 'function' ? hooks.fxRate() : hooks.fxRate),
+    fxRates: () => (typeof hooks.fxRates === 'function' ? hooks.fxRates() : hooks.fxRates),
     settingsError: () => '',
     state: () => (typeof hooks.state === 'function' ? hooks.state() : (hooks.state ?? { contextWindow: { maxTokens: 200000 } })),
     accounts: () => accountsData,
@@ -2654,10 +2656,47 @@ test('Token unit (compact/zh), silent live FX currency display (USD/CNY with 6.7
   // Select CNY -> saves currency and renders NO manual rate panel/input
   setUi.find(tree, 'agy-currency-select-CNY').props.onClick();
   assert.deepEqual({ ...changes.at(-1) }, { currency: 'CNY' });
+  // All 16 global currency options are rendered cleanly with ISO code + symbol labels
+  for (const [code, label] of [
+    ['USD', 'USD ($)'], ['CNY', 'CNY (¥)'], ['HKD', 'HKD (HK$)'], ['TWD', 'TWD (NT$)'],
+    ['EUR', 'EUR (€)'], ['GBP', 'GBP (£)'], ['JPY', 'JPY (¥)'], ['KRW', 'KRW (₩)'],
+    ['THB', 'THB (฿)'], ['SGD', 'SGD (S$)'], ['CAD', 'CAD (C$)'], ['AUD', 'AUD (A$)'],
+    ['BRL', 'BRL (R$)'], ['TRY', 'TRY (₺)'], ['VND', 'VND (₫)'], ['RUB', 'RUB (₽)']
+  ]) {
+    const opt = setUi.find(tree, `agy-currency-select-${code}`);
+    assert.ok(opt, `missing currency option ${code}`);
+    assert.equal(setUi.collectText(opt).trim(), label);
+  }
+  setUi.find(tree, 'agy-currency-select-JPY').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { currency: 'JPY' });
   tree = setUi.renderSettings();
   assert.equal(setUi.find(tree, 'agy-setting-row-cnyRate'), null);
   assert.equal(setUi.find(tree, 'agy-cny-rate-input'), null);
   assert.equal(setUi.collectText(tree).includes('参考汇率'), false);
+
+  // 5. Multi-currency rendering: zero-decimal JPY & VND (no .00 clutter) + 2-decimal THB & EUR
+  const jpyUi = createPanelHarness(null, { enabled: true, language: 'zh-CN', overviewRange: '24h', tokenUnit: 'compact', currency: 'JPY', multiAccount: false }, { fxRates: { JPY: 155 } });
+  const jpyOvText = jpyUi.collectText(jpyUi.renderOverview(sampleDash));
+  assert.ok(jpyOvText.includes('费用 (JPY)'));
+  assert.ok(jpyOvText.includes('¥1,550'));
+  assert.equal(jpyOvText.includes('¥1,550.00'), false);
+  const jpyPriceText = jpyUi.collectText(jpyUi.renderPricing(sampleDash));
+  assert.ok(jpyPriceText.includes('每百万 Token 单价 (JPY)'));
+  assert.ok(jpyPriceText.includes('¥620'));
+  assert.ok(jpyPriceText.includes('¥3,100'));
+
+  const thbUi = createPanelHarness(null, { enabled: true, language: 'en', overviewRange: '24h', tokenUnit: 'compact', currency: 'THB', multiAccount: false }, { fxRates: { THB: 35 } });
+  const thbOvText = thbUi.collectText(thbUi.renderOverview(sampleDash));
+  assert.ok(thbOvText.includes('Cost (THB)'));
+  assert.ok(thbOvText.includes('฿350.00'));
+  const thbPriceText = thbUi.collectText(thbUi.renderPricing(sampleDash));
+  assert.ok(thbPriceText.includes('Price per 1M tokens (THB)'));
+  assert.ok(thbPriceText.includes('฿140.00'));
+
+  const vndUi = createPanelHarness(null, { enabled: true, language: 'en', overviewRange: '24h', tokenUnit: 'compact', currency: 'VND', multiAccount: false });
+  const vndOvText = vndUi.collectText(vndUi.renderOverview(sampleDash));
+  assert.ok(vndOvText.includes('₫254,000'));
+  assert.equal(vndOvText.includes('₫254,000.00'), false);
 
   // Live Settings search from default general tab finds both rows via Chinese & English keywords
   setUi.find(tree, 'agy-settings-cat-general').props.onClick();
@@ -2667,6 +2706,12 @@ test('Token unit (compact/zh), silent live FX currency display (USD/CNY with 6.7
   assert.ok(setUi.find(tree, 'agy-setting-row-currency'));
   assert.equal(setUi.find(tree, 'agy-setting-row-cnyRate'), null);
   assert.equal(setUi.find(tree, 'agy-setting-row-tokenUnit'), null);
+
+  for (const query of ['泰铢', '日元', '欧元', 'THB', 'EUR']) {
+    setUi.find(tree, 'agy-settings-search').props.onChange({ target: { value: query } });
+    tree = setUi.renderSettings();
+    assert.ok(setUi.find(tree, 'agy-setting-row-currency'), `search query "${query}" should find currency row`);
+  }
 
   setUi.find(tree, 'agy-settings-search').props.onChange({ target: { value: '亿' } });
   tree = setUi.renderSettings();
@@ -4447,14 +4492,29 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
 
   drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
   assert.ok(drawer);
-  assert.equal(ui.find(drawer, 'agy-setting-row-externalCodexEffort'), null, 'Effort row hidden when target is Auto');
+  assert.equal(ui.find(drawer, 'agy-setting-row-externalCodexEffort'), null, 'Standalone effort row removed and folded into 3-column picker');
+  assert.ok(ui.find(drawer, 'agy-setting-row-externalPermission'), 'Workspace permission stays as its own separate Settings row');
 
-  // Open searchable Execution model picker -> shows TWO sections (本机 Codex + 自定义供应商) & Refresh button
+  // Open T3-style 3-column Execution model & Thinking level picker
   ui.find(drawer, 'agy-setting-externalWorkerTarget').props.onClick();
   settingsTree = ui.renderSettings();
   drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
-  const picker = ui.find(drawer, 'agy-external-target-picker');
+  let picker = ui.find(drawer, 'agy-external-target-picker');
   assert.ok(picker);
+  assert.equal(ui.find(picker, 'agy-setting-externalPermission'), null, 'Permission selector must NOT appear inside model picker');
+
+  // Left provider rail: Auto + Codex + Custom Provider
+  const rail = ui.find(picker, 'agy-ext-picker-rail');
+  assert.ok(rail, 'Provider icon rail rendered');
+  assert.ok(ui.find(rail, 'agy-ext-picker-rail-auto'));
+  assert.ok(ui.find(rail, 'agy-ext-picker-rail-codex'));
+  assert.ok(ui.find(rail, 'agy-ext-picker-rail-prov-relay'));
+
+  // Right thinking pane shows calm empty hint when Auto ('') is selected
+  assert.ok(ui.find(picker, 'agy-external-effort-pane'));
+  assert.ok(ui.find(picker, 'agy-external-effort-empty'));
+
+  // Auto rail shows both Local Codex and Custom providers sections
   const codexSec = ui.find(picker, 'agy-ext-picker-section-codex');
   assert.ok(codexSec, 'Codex section rendered when codex.available is true');
   assert.ok(ui.collectText(codexSec).includes('本机 Codex'));
@@ -4469,6 +4529,18 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   assert.ok(ui.find(picker, 'agy-setting-externalWorkerTarget-option-codex::fast-No-Effort'));
   assert.ok(ui.find(picker, 'agy-setting-externalWorkerTarget-option-prov-relay::gpt-6.2-astra'));
 
+  // Clicking provider rail filters middle column to that provider only
+  ui.find(rail, 'agy-ext-picker-rail-prov-relay').props.onClick();
+  settingsTree = ui.renderSettings();
+  picker = ui.find(settingsTree, 'agy-external-target-picker');
+  assert.equal(ui.find(picker, 'agy-setting-externalWorkerTarget-option-codex::default'), null, 'Provider rail hides Codex entries');
+  assert.ok(ui.find(picker, 'agy-setting-externalWorkerTarget-option-prov-relay::gpt-6.2-astra'));
+  ui.find(picker, 'agy-ext-picker-rail-codex').props.onClick();
+  settingsTree = ui.renderSettings();
+  picker = ui.find(settingsTree, 'agy-external-target-picker');
+  assert.ok(ui.find(picker, 'agy-setting-externalWorkerTarget-option-codex::cpa/GPT-6.2-Astra'));
+  assert.equal(ui.find(picker, 'agy-setting-externalWorkerTarget-option-prov-relay::gpt-6.2-astra'), null, 'Codex rail hides provider entries');
+
   // Clicking Refresh icon triggers listExternalWorkers({ forceCodexCatalog: true })
   const refreshBtn = ui.find(picker, 'agy-ext-catalog-refresh');
   assert.ok(refreshBtn);
@@ -4476,61 +4548,170 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   await new Promise(r => setImmediate(r));
   assert.deepEqual({ ...listCalls.at(-1) }, { forceCodexCatalog: true });
 
-  // Pick codex::cpa/GPT-6.2-Astra -> reveals dynamic 推理强度 with ONLY its 4 declared levels!
-  exactCaseOpt.props.onClick();
+  // Pick codex::cpa/GPT-6.2-Astra -> keeps 3-column popover open & reveals ONLY its 4 declared levels in right Thinking Level pane!
+  ui.find(picker, 'agy-setting-externalWorkerTarget-option-codex::cpa/GPT-6.2-Astra').props.onClick();
   assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra' });
   settingsTree = ui.renderSettings();
   drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
-  const effortRow = ui.find(drawer, 'agy-setting-row-externalCodexEffort');
-  assert.ok(effortRow, 'Dynamic Reasoning effort row appears for Codex model with supportedReasoningEfforts');
-  assert.ok(ui.collectText(effortRow).includes('推理强度'));
-  assert.ok(ui.collectText(effortRow).includes('模型默认 (high)'));
+  assert.equal(ui.find(drawer, 'agy-setting-row-externalCodexEffort'), null, 'No separate Codex effort row');
+  picker = ui.find(drawer, 'agy-external-target-picker');
+  assert.ok(picker, 'Picker stays open after selecting model so user can adjust Thinking Level');
+  let effortPane = ui.find(picker, 'agy-external-effort-pane');
+  assert.ok(ui.collectText(effortPane).includes('思考级别'));
+  assert.ok(ui.collectText(ui.find(effortPane, 'agy-external-effort-model')).includes('cpa/GPT-6.2-Astra'));
+  assert.ok(ui.find(effortPane, 'agy-setting-externalWorkerEffort-default'));
+  assert.ok(ui.collectText(ui.find(effortPane, 'agy-setting-externalWorkerEffort-default')).includes('high'));
   for (const lvl of ['low', 'high', 'xhigh', 'ultra']) {
-    assert.ok(ui.find(effortRow, `agy-setting-externalCodexEffort-${lvl}`), `Declared effort ${lvl} must appear`);
+    assert.ok(ui.find(effortPane, `agy-setting-externalWorkerEffort-${lvl}`), `Declared Codex effort ${lvl} must appear`);
   }
   for (const absent of ['none', 'minimal', 'medium', 'max']) {
-    assert.equal(ui.find(effortRow, `agy-setting-externalCodexEffort-${absent}`), null, `Undeclared effort ${absent} must NOT appear`);
+    assert.equal(ui.find(effortPane, `agy-setting-externalWorkerEffort-${absent}`), null, `Undeclared Codex effort ${absent} must NOT appear`);
   }
 
-  // Pick xhigh effort
-  ui.find(effortRow, 'agy-setting-externalCodexEffort-xhigh').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalCodexEffort: 'xhigh' });
+  // Pick xhigh effort -> updates both externalWorkerEffort & externalCodexEffort and shows subtle trigger badge
+  ui.find(effortPane, 'agy-setting-externalWorkerEffort-xhigh').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerEffort: 'xhigh', externalCodexEffort: 'xhigh' });
+  settingsTree = ui.renderSettings();
+  const codexBadge = ui.find(settingsTree, 'agy-setting-externalWorkerTarget-effort-badge');
+  assert.ok(codexBadge);
+  assert.equal(ui.collectText(codexBadge).trim(), 'xhigh');
 
-  // Switch to Codex model with empty supportedReasoningEfforts -> clears stale effort AND hides effort row!
-  settingsTree = ui.renderSettings();
-  drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
-  ui.find(drawer, 'agy-setting-externalWorkerTarget').props.onClick();
-  settingsTree = ui.renderSettings();
+  // Switch to Codex model with empty supportedReasoningEfforts -> clears stale effort & shows unsupported hint in right pane
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::fast-No-Effort').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'codex::fast-No-Effort', externalCodexEffort: '' });
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'codex::fast-No-Effort', externalWorkerEffort: '', externalCodexEffort: '' });
   settingsTree = ui.renderSettings();
-  drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
-  assert.equal(ui.find(drawer, 'agy-setting-row-externalCodexEffort'), null, 'Effort row hidden when model declares empty supportedReasoningEfforts');
+  assert.ok(ui.find(settingsTree, 'agy-external-effort-unsupported'));
+  assert.equal(ui.find(settingsTree, 'agy-setting-externalWorkerTarget-effort-badge'), null);
 
-  // Switch back to cpa/GPT-6.2-Astra -> set xhigh -> switch to Direct-API model -> clears stale effort & hides effort row!
-  ui.find(drawer, 'agy-setting-externalWorkerTarget').props.onClick();
-  settingsTree = ui.renderSettings();
+  // Switch back to cpa/GPT-6.2-Astra -> set ultra -> switch to Direct-API model -> clears incompatible ultra AND displays all 6 custom provider thinking levels!
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::cpa/GPT-6.2-Astra').props.onClick();
   settingsTree = ui.renderSettings();
-  ui.find(settingsTree, 'agy-setting-externalCodexEffort-xhigh').props.onClick();
+  ui.find(settingsTree, 'agy-setting-externalWorkerEffort-ultra').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerEffort: 'ultra', externalCodexEffort: 'ultra' });
   settingsTree = ui.renderSettings();
-  ui.find(settingsTree, 'agy-setting-externalWorkerTarget').props.onClick();
+  ui.find(settingsTree, 'agy-ext-picker-rail-prov-relay').props.onClick();
   settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-prov-relay::gpt-6.2-astra').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-relay::gpt-6.2-astra', externalCodexEffort: '' });
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-relay::gpt-6.2-astra', externalWorkerEffort: '', externalCodexEffort: '' });
   settingsTree = ui.renderSettings();
-  assert.equal(ui.find(settingsTree, 'agy-setting-row-externalCodexEffort'), null, 'Effort row completely hidden for Direct-API models');
+  effortPane = ui.find(settingsTree, 'agy-external-effort-pane');
+  for (const lvl of ['default', 'none', 'low', 'medium', 'high', 'xhigh']) {
+    assert.ok(ui.find(effortPane, `agy-setting-externalWorkerEffort-${lvl}`), `Custom provider effort ${lvl} must appear`);
+  }
+  ui.find(effortPane, 'agy-setting-externalWorkerEffort-high').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerEffort: 'high' });
+  settingsTree = ui.renderSettings();
+  const customBadge = ui.find(settingsTree, 'agy-setting-externalWorkerTarget-effort-badge');
+  assert.ok(customBadge, 'Outer trigger displays subtle thinking level badge for custom provider');
+  assert.equal(ui.collectText(customBadge).trim(), 'High');
 
-  // When codex.available is false, Codex section is hidden in picker
+  // Switching from custom provider (high) to Codex model that supports high preserves high!
+  ui.find(settingsTree, 'agy-ext-picker-rail-codex').props.onClick();
+  settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::cpa/GPT-6.2-Astra').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'codex::cpa/GPT-6.2-Astra', externalWorkerEffort: 'high', externalCodexEffort: 'high' });
+
+  // When codex.available is false, Codex section & rail hide cleanly after refresh
   codexCatalog = { available: false, version: '', source: '', path: '', defaultModel: '', defaultEffort: '', models: [] };
-  ui.find(settingsTree, 'agy-setting-externalWorkerTarget').props.onClick();
+  settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-setting-externalWorkerTarget-clear').props.onClick();
   settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-ext-catalog-refresh').props.onClick();
   await new Promise(r => setImmediate(r));
   settingsTree = ui.renderSettings();
   assert.equal(ui.find(settingsTree, 'agy-ext-picker-section-codex'), null, 'Codex section hidden when codex.available is false');
+  assert.equal(ui.find(settingsTree, 'agy-ext-picker-rail-codex'), null, 'Codex rail icon hidden when codex.available is false and target is not codex');
   assert.ok(ui.find(settingsTree, 'agy-ext-picker-section-providers'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
+});
+
+test('Issue #228 follow-up: custom provider thinking levels match model capabilities and hide unsupported options', async () => {
+  const changes = [];
+  const providers = [
+    {
+      id: 'prov-cpa',
+      name: 'CPA',
+      protocol: 'openai',
+      baseUrl: 'https://relay.example.com/v1',
+      hasApiKey: true,
+      models: [
+        'ais/gemini-3.8-flash',
+        'gemini-4-neon',
+        'gemini-3.8-flash-high',
+        'gpt-4o',
+        'deepseek-v4-flash-vision',
+        'custom-meta-model',
+        'custom-no-think'
+      ],
+      modelMeta: {
+        'custom-meta-model': { contextWindow: 128000, reasoningEfforts: ['low', 'high'], fetchedAt: 1 },
+        'custom-no-think': { contextWindow: 128000, reasoningEfforts: [], fetchedAt: 1 }
+      }
+    }
+  ];
+  const ui = createPanelHarness(
+    null,
+    { enabled: true, externalSubagents: true, externalWorkerTarget: 'prov-cpa::ais/gemini-3.8-flash', externalWorkerEffort: 'xhigh', language: 'zh-CN' },
+    {
+      onChange: patch => changes.push(patch),
+      betaProviders: () => providers,
+      externalWorkers: () => ({ available: false, models: [] }),
+      listExternalWorkers: async () => ({ ok: true, codex: { available: false, models: [] }, providers })
+    }
+  );
+  ui.find(ui.renderSettings(), 'agy-settings-cat-beta').props.onClick();
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalWorkerTarget').props.onClick();
+  tree = ui.renderSettings();
+
+  // ais/gemini-3.8-flash: supports default/none/low/medium/high, MUST NOT show xhigh (and stale xhigh badge must be hidden!)
+  let pane = ui.find(tree, 'agy-external-effort-pane');
+  for (const lvl of ['default', 'none', 'low', 'medium', 'high']) {
+    assert.ok(ui.find(pane, `agy-setting-externalWorkerEffort-${lvl}`), `gemini-3.8-flash should expose ${lvl}`);
+  }
+  assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-xhigh'), null, 'gemini-3.8-flash must NOT expose xhigh');
+  assert.equal(ui.find(tree, 'agy-setting-externalWorkerTarget-effort-badge'), null, 'stale unsupported xhigh badge must NOT show');
+
+  // Select high on gemini-3.8-flash
+  ui.find(pane, 'agy-setting-externalWorkerEffort-high').props.onClick();
+  tree = ui.renderSettings();
+  assert.equal(ui.collectText(ui.find(tree, 'agy-setting-externalWorkerTarget-effort-badge')).trim(), 'High');
+
+  // Switch to gemini-4-neon -> preserves high, exposes default/low/medium/high, hides none and xhigh
+  ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-cpa::gemini-4-neon').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-cpa::gemini-4-neon' });
+  tree = ui.renderSettings();
+  pane = ui.find(tree, 'agy-external-effort-pane');
+  for (const lvl of ['default', 'low', 'medium', 'high']) {
+    assert.ok(ui.find(pane, `agy-setting-externalWorkerEffort-${lvl}`), `gemini-4-neon should expose ${lvl}`);
+  }
+  assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-none'), null);
+  assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-xhigh'), null);
+
+  // Switch to fixed-effort alias gemini-3.8-flash-high -> clears effort and shows unsupported notice
+  ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-cpa::gemini-3.8-flash-high').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-cpa::gemini-3.8-flash-high', externalWorkerEffort: '', externalCodexEffort: '' });
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-external-effort-unsupported'));
+  assert.equal(ui.find(tree, 'agy-external-effort-list'), null);
+
+  // Non-reasoning gpt-4o and vision-only model -> unsupported
+  for (const model of ['gpt-4o', 'deepseek-v4-flash-vision', 'custom-no-think']) {
+    ui.find(tree, `agy-setting-externalWorkerTarget-option-prov-cpa::${model}`).props.onClick();
+    tree = ui.renderSettings();
+    assert.ok(ui.find(tree, 'agy-external-effort-unsupported'), `${model} must show unsupported state`);
+    assert.equal(ui.find(tree, 'agy-external-effort-list'), null, `${model} must NOT render effort listbox`);
+  }
+
+  // Explicit modelMeta.reasoningEfforts overrides heuristics
+  ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-cpa::custom-meta-model').props.onClick();
+  tree = ui.renderSettings();
+  pane = ui.find(tree, 'agy-external-effort-pane');
+  assert.ok(ui.find(pane, 'agy-setting-externalWorkerEffort-default'));
+  assert.ok(ui.find(pane, 'agy-setting-externalWorkerEffort-low'));
+  assert.ok(ui.find(pane, 'agy-setting-externalWorkerEffort-high'));
+  assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-medium'), null);
+  assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-xhigh'), null);
 });
 
 test('Settings keeps saved Codex effort visible on catalog fallback, warns on unconfigured Codex model, and Workspace renders live activeAction, stall warning, rerouted/worktree/audit badges', async () => {
@@ -4609,7 +4790,7 @@ test('Settings keeps saved Codex effort visible on catalog fallback, warns on un
     }
   );
 
-  // 1. Settings (Beta tab) shows unconfigured-model warning AND keeps Reasoning Effort row visible so saved effort never disappears
+  // 1. Settings (Beta tab) shows unconfigured-model warning AND keeps saved effort visible inside the 3-column picker
   let settingsTree = ui.renderSettings();
   ui.find(settingsTree, 'agy-settings-cat-beta').props.onClick();
   settingsTree = ui.renderSettings();
@@ -4617,9 +4798,11 @@ test('Settings keeps saved Codex effort visible on catalog fallback, warns on un
   assert.ok(drawer);
   const warningNode = ui.find(drawer, 'agy-setting-externalWorkerTarget-warning');
   assert.ok(warningNode, 'Unconfigured saved Codex model must display a clear warning');
-  const effortRow = ui.find(drawer, 'agy-setting-row-externalCodexEffort');
-  assert.ok(effortRow, 'Reasoning effort selector must remain visible when saved Codex model misses catalog');
-  assert.ok(ui.find(effortRow, 'agy-setting-externalCodexEffort-max'));
+  ui.find(drawer, 'agy-setting-externalWorkerTarget').props.onClick();
+  settingsTree = ui.renderSettings();
+  const effortPane = ui.find(settingsTree, 'agy-external-effort-pane');
+  assert.ok(effortPane, 'Thinking effort pane must remain visible when saved Codex model misses catalog');
+  assert.ok(ui.find(effortPane, 'agy-setting-externalWorkerEffort-max'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
 
   // 2. Overview row shows stalled amber indicator and zero middle dots
@@ -5251,6 +5434,7 @@ test('Windows switch distinguishes worker readiness, reload drift, temporary vau
     assert.equal(cached.activeId, a.id);
     assert.equal(cached.accounts.find(v => v.id === b.id).hasCredential, true);
     assert.equal(cached.switchPending, undefined);
+    assert.equal(cached.manualSwitchConfirmed, undefined);
     assert.equal(backups.length, backupsBefore);
     assert.throws(() => store.switchAccount(b.id, { auto: true }), /冷却中/);
 
@@ -5261,6 +5445,8 @@ test('Windows switch distinguishes worker readiness, reload drift, temporary vau
     assert.equal(confirmed.activeId, b.id);
     assert.equal(confirmed.canRecordQuota, true);
     assert.equal(confirmed.switchPending, undefined);
+    assert.equal(confirmed.manualSwitchConfirmed, true);
+    assert.equal(store.syncActive({ email: b.email }).manualSwitchConfirmed, undefined);
     assert.equal(backups.at(-1), b.id);
 
     await store.switchAccount(a.id);
@@ -6312,4 +6498,164 @@ test('Issue #208 CLI source badges/filters/search & includeCliUsage toggle and h
   for (const forbidden of ['\u00b7', '\u2022', '\u2027', '\u30fb']) {
     assert.equal(ui.collectText(settingsTree).includes(forbidden), false);
   }
+});
+
+test('Issue #218 / PR #219: autoCollapseMcpTools renders subordinate autoCollapseMcpMode selector when enabled', () => {
+  const changes = [];
+  let opts = {
+    enabled: true,
+    language: 'zh-CN',
+    autoExpandThinking: false,
+    autoCollapseMcpTools: false,
+    autoCollapseMcpMode: 'done'
+  };
+  const ui = createPanelHarness(null, opts, {
+    onChange: patch => {
+      changes.push(patch);
+      opts = { ...opts, ...patch };
+    }
+  });
+
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-features').props.onClick();
+  tree = ui.renderSettings();
+
+  assert.ok(ui.find(tree, 'agy-setting-row-autoExpandThinking'));
+  assert.ok(ui.find(tree, 'agy-setting-row-autoCollapseMcpTools'));
+  assert.equal(ui.find(tree, 'agy-setting-row-autoCollapseMcpMode'), null, 'subordinate mode drawer hidden when OFF');
+
+  ui.find(tree, 'agy-setting-autoCollapseMcpTools').props.onCheckedChange(true);
+  assert.deepEqual({ ...changes.at(-1) }, { autoCollapseMcpTools: true });
+  tree = ui.renderSettings();
+
+  assert.ok(ui.find(tree, 'agy-setting-row-autoCollapseMcpMode'), 'subordinate mode drawer visible when ON');
+  const doneItem = ui.find(tree, 'agy-setting-autoCollapseMcpMode-done');
+  const alwaysItem = ui.find(tree, 'agy-setting-autoCollapseMcpMode-always');
+  assert.ok(doneItem && alwaysItem);
+  assert.equal(ui.collectText(doneItem).trim(), '完成后自动收起');
+  assert.equal(ui.collectText(alwaysItem).trim(), '默认立即收起');
+
+  alwaysItem.props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { autoCollapseMcpMode: 'always' });
+  doneItem.props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { autoCollapseMcpMode: 'done' });
+
+  for (const forbidden of ['\u00b7', '\u2022', '\u2027', '\u30fb']) {
+    assert.equal(ui.collectText(tree).includes(forbidden), false);
+  }
+});
+
+test('macOS animation FPS is selectable from Motion & sidebar', () => {
+  const changes = [];
+  const ui = createPanelHarness(null, { animationFps: 30 }, {
+    platform: 'darwin',
+    motion: { fpsOptions: [15, 24, 30, 45, 60, 0] },
+    onChange: patch => changes.push(patch),
+  });
+  let tree = ui.renderSettings();
+  assert.equal(ui.find(tree, 'agy-setting-row-animationFps'), null);
+  ui.find(tree, 'agy-settings-cat-beams').props.onClick();
+  tree = ui.renderSettings();
+  const row = ui.find(tree, 'agy-setting-row-animationFps');
+  assert.equal(row.props.label, '动画帧率');
+  assert.equal(row.props.description, '状态动画和 3D 小球');
+  assert.equal(row.props.rightElement.props.testId, 'agy-setting-animationFps');
+  assert.equal(ui.collectText(ui.find(tree, 'agy-setting-animationFps')).trim(), '30 FPS');
+  assert.ok(ui.find(tree, 'agy-setting-animationFps-30').props.selected);
+  ui.find(tree, 'agy-setting-animationFps-45').props.onClick();
+  tree = ui.renderSettings();
+  assert.equal(ui.collectText(ui.find(tree, 'agy-setting-animationFps')).trim(), '45 FPS');
+  assert.equal(ui.collectText(ui.find(tree, 'agy-setting-animationFps-0')).trim(), '跟随屏幕');
+  ui.find(tree, 'agy-setting-animationFps-0').props.onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(changes)), [{ animationFps: 45 }, { animationFps: 0 }]);
+
+  const other = createPanelHarness(null, { animationFps: 30 }, { platform: 'win32' });
+  other.find(other.renderSettings(), 'agy-settings-cat-beams').props.onClick();
+  assert.equal(other.find(other.renderSettings(), 'agy-setting-row-animationFps'), null);
+});
+
+test('Issue #225: unified Settings typography keeps sub-settings and slider labels at 13px/400 (never heavier than native UP rows) with clean spacing and zero raw numeric font-weight', () => {
+  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const styleStart = panelsSrc.indexOf('style.textContent=`');
+  const styleEnd = panelsSrc.indexOf('`;document.head.append(style);', styleStart);
+  assert.ok(styleStart > 0 && styleEnd > styleStart, 'Expected panel CSS block');
+  const css = panelsSrc.slice(styleStart, styleEnd);
+
+  const extractRule = selector => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = css.match(new RegExp(`(?:^|[}\\n\\s])${escaped}\\{([^}]*)\\}`));
+    assert.ok(match, `Expected CSS rule for ${selector}`);
+    return match[1];
+  };
+
+  // Page title & section headings scale
+  const h1Rule = extractRule('.pt-header h1');
+  assert.match(h1Rule, /font-size:20px/);
+  assert.match(h1Rule, /font-weight:var\(--agy-fw-semibold,600\)/);
+  assert.match(h1Rule, /line-height:1\.25/);
+
+  const pageSecRule = extractRule('.pt-page h3,.pt-section-title');
+  assert.match(pageSecRule, /font-size:15px/);
+  assert.match(pageSecRule, /font-weight:var\(--agy-fw-semibold,600\)!important/);
+  assert.match(pageSecRule, /line-height:1\.35/);
+
+  const qpSecRule = extractRule('.pt-qp h3,.pt-qp .pt-section-title');
+  assert.match(qpSecRule, /font-size:14px/);
+  assert.match(qpSecRule, /font-weight:var\(--agy-fw-semibold,600\)!important/);
+  assert.match(qpSecRule, /line-height:1\.35/);
+
+  // Sub-settings, proxy/sync/modal field labels, and slider labels MUST use 13px / var(--agy-fw-normal,400) / line-height:1.45 / var(--foreground)
+  for (const sel of ['.pt-bubble-title', '.pt-proxy-field-label', '.pt-bubble-strength-label']) {
+    const rule = extractRule(sel);
+    assert.match(rule, /font-size:13px/, `${sel} must be 13px`);
+    assert.match(rule, /font-weight:var\(--agy-fw-normal,400\)/, `${sel} must use --agy-fw-normal,400`);
+    assert.doesNotMatch(rule, /agy-fw-(?:medium|semibold|bold)|(?:500|600|700)/, `${sel} must never be heavier than native UP rows`);
+    assert.match(rule, /line-height:1\.45/, `${sel} must use line-height:1.45`);
+    assert.match(rule, /color:var\(--foreground\)/, `${sel} must use var(--foreground)`);
+  }
+
+  // Descriptions & meta spacing inside sub-drawers / proxy panels
+  const metaRule = extractRule('.pt-bubble-meta');
+  assert.match(metaRule, /gap:4px/);
+
+  const descRule = extractRule('.pt-bubble-panel .pt-muted,.pt-bubble-meta .pt-muted,.pt-proxy-fields .pt-muted');
+  assert.match(descRule, /font-size:12px/);
+  assert.match(descRule, /font-weight:var\(--agy-fw-normal,400\)/);
+  assert.match(descRule, /line-height:1\.5/);
+  assert.match(descRule, /color:var\(--muted-foreground\)/);
+
+  // Slider sub-row divider keeps full 10px top spacing and selected chips never outweigh sibling sub-row labels
+  assert.match(extractRule('.pt-bubble-strength-row.pt-beam-subrow'), /padding-top:10px/);
+  assert.doesNotMatch(extractRule('.pt-bubble-pill[aria-pressed=true]'), /font-weight:var\(--agy-fw-(?:medium|semibold|bold)/);
+
+  // Card headings, provider/account names, table headers, modal titles, and strong tags follow unified weights with zero raw numeric font-weight
+  assert.match(extractRule('.pt-card-head h2'), /font-size:14px;font-weight:var\(--agy-fw-medium,500\);line-height:1\.35/);
+  assert.match(extractRule('.pt-provider-name'), /font-size:14px;font-weight:var\(--agy-fw-medium,500\);line-height:1\.4/);
+  assert.match(extractRule('.pt-acct-cell-name'), /font-weight:var\(--agy-fw-medium,500\);font-size:13px;line-height:1\.4/);
+  assert.match(extractRule('.pt-acct-table th'), /font-size:12px;color:var\(--muted-foreground\);font-weight:var\(--agy-fw-normal,400\)/);
+  assert.match(extractRule('.pt-acct-chip-meta strong'), /font-weight:var\(--agy-fw-medium,500\)/);
+  assert.match(extractRule('.pt-provider-modal-title'), /font-size:15px;font-weight:var\(--agy-fw-semibold,600\);line-height:1\.35/);
+  assert.match(extractRule('.pt-perm-title'), /font-size:13px;line-height:1\.4;font-weight:var\(--agy-fw-medium,500\)/);
+
+  // Zero raw numeric font-weight declarations and zero forbidden separator dots
+  assert.equal(/font-weight\s*:\s*(?:100|200|300|400|500|600|700|800|900)(?=[;}!])/.test(panelsSrc), false);
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(panelsSrc), false);
+
+  // Render Settings with bubble, beam, and proxy panels active to confirm live JSX classes align with unified rules
+  const ui = createPanelHarness(null, {
+    enabled: true,
+    language: 'zh-CN',
+    userBubbleTint: true,
+    composerWorkingBeam: true,
+    proxyEnabled: true
+  });
+  let tree = ui.renderSettings();
+  const bubblePanel = ui.find(tree, 'agy-setting-row-userBubbleColor');
+  assert.ok(bubblePanel);
+  assert.equal(ui.findAll(bubblePanel, n => n.props?.className === 'pt-bubble-title').length, 1);
+  assert.equal(ui.findAll(bubblePanel, n => n.props?.className === 'pt-bubble-strength-label').length, 1);
+
+  ui.find(tree, 'agy-settings-cat-accounts').props.onClick();
+  tree = ui.renderSettings();
+  assert.ok(ui.findAll(tree, n => n.props?.className === 'pt-proxy-field-label').length >= 2);
 });

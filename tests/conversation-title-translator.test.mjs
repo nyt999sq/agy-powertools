@@ -762,3 +762,88 @@ test('sidecars/inspector/main.mjs wires betaSidebarTitleTranslateSince, syncTitl
   assert.match(mainSrc, /betaSidebarTitleTranslateSince\s*=\s*Date\.now\(\)/);
   assert.match(mainSrc, /stop\.syncTitleRenamer\?\.\(\)/);
 });
+
+test('createConversationTitleAutoRenamer honors betaTranslateTargetLang independently from UI language and resets retries on change', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-title-target-lang-'));
+  try {
+    const startMs = Date.parse('2026-06-01T00:00:00Z');
+    const createdIso = new Date(startMs + 2000).toISOString();
+    const convs = new Map([
+      ['conv-zh-to-en', { id: 'conv-zh-to-en', metadata: { createTime: createdIso }, annotations: { title: '修复缓存失效问题' } }],
+      ['conv-en-to-ja', { id: 'conv-en-to-ja', metadata: { createTime: createdIso }, annotations: { title: 'Refactor cache invalidation' } }]
+    ]);
+    const updates = [];
+    const seenTargets = [];
+    let failFirst = true;
+
+    const fetcher = async (url, init) => {
+      const method = url.split('/').pop();
+      const body = JSON.parse(init.body || '{}');
+      if (method === 'ListConversations') {
+        return { ok: true, status: 200, async json() { return { conversations: [...convs.values()] }; } };
+      }
+      if (method === 'GetConversation') {
+        return { ok: true, status: 200, async json() { return convs.get(body.conversationId); } };
+      }
+      if (method === 'UpdateConversation') {
+        updates.push(body);
+        const item = convs.get(body.conversationId);
+        item.annotations = { ...item.annotations, ...body.annotations };
+        return { ok: true, status: 200, async json() { return item; } };
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    };
+
+    const settings = {
+      enabled: true,
+      language: 'zh-CN',
+      betaTranslateTargetLang: 'en',
+      betaSidebarTitleTranslate: true,
+      betaSidebarTitleTranslateSince: startMs,
+      betaThinkingEngine: 'free'
+    };
+
+    const renamer = createConversationTitleAutoRenamer({
+      getSettings: () => settings,
+      translator: {
+        async translate({ text, targetLang }) {
+          seenTargets.push({ text, targetLang });
+          if (failFirst) {
+            failFirst = false;
+            return { ok: false, text: '' };
+          }
+          return { ok: true, text: `[${targetLang}] ${text}` };
+        }
+      },
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42001', ANTIGRAVITY_CSRF_TOKEN: 'tok-target' },
+      fetcher,
+      dataDir: dir,
+      pollIntervalMs: 0,
+      maxRetries: 2,
+      now: () => startMs + 5000
+    });
+
+    // UI is zh-CN, target is en -> Chinese title translates to en, English title is skipped as already target language
+    await renamer.pollOnce();
+    assert.equal(convs.get('conv-en-to-ja').annotations.title, 'Refactor cache invalidation');
+    assert.equal(seenTargets.length, 1);
+    assert.deepEqual(seenTargets[0], { text: '修复缓存失效问题', targetLang: 'en' });
+
+    // Switching betaTranslateTargetLang clears failure counter in sync() and translates using the new target language
+    settings.betaTranslateTargetLang = 'ja';
+    renamer.sync();
+    await renamer.pollOnce();
+    assert.equal(convs.get('conv-zh-to-en').annotations.title, '[ja] 修复缓存失效问题');
+    assert.deepEqual(seenTargets[1], { text: '修复缓存失效问题', targetLang: 'ja' });
+
+    // Clearing betaTranslateTargetLang falls back to UI language (zh-CN)
+    convs.set('conv-fallback', { id: 'conv-fallback', metadata: { createTime: createdIso }, annotations: { title: 'Debug proxy startup' } });
+    settings.betaTranslateTargetLang = '';
+    renamer.sync();
+    await renamer.pollOnce();
+    assert.equal(convs.get('conv-fallback').annotations.title, '[zh-CN] Debug proxy startup');
+    assert.equal(updates.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

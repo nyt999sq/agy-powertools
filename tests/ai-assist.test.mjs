@@ -9,11 +9,15 @@ import {
   AI_PROTOCOLS,
   AI_PROVIDERS,
   DEFAULT_BASE_URLS,
+  buildAgentTurnRequest,
+  buildCompletionRequest,
   clearProviderWebSearchCache,
   completeAgentTurn,
   completeText,
   isLoopbackHost,
   listModels,
+  normalizeAiReasoningEffort,
+  resolveProtocolReasoningParams,
   streamText,
   testConnection,
   validateAiEndpoint
@@ -1083,13 +1087,14 @@ test('createAiProvidersStore.resolveModelAsync resolves API-key providers, rejec
 // 3. lib/translator.mjs tests
 // ============================================================================
 
-test('mapTargetLang maps all 12 Powertools languages accurately for Google and Edge', () => {
+test('mapTargetLang maps all 13 Powertools languages accurately for Google and Edge', () => {
   assert.deepEqual(TRANSLATE_ENGINES, ['free', 'ai']);
   assert.deepEqual(mapTargetLang('zh-CN'), { lang: 'zh-CN', google: 'zh-CN', edge: 'zh-Hans', label: 'Simplified Chinese' });
   assert.deepEqual(mapTargetLang('zh-TW'), { lang: 'zh-TW', google: 'zh-TW', edge: 'zh-Hant', label: 'Traditional Chinese' });
   assert.deepEqual(mapTargetLang('pt-BR'), { lang: 'pt-BR', google: 'pt', edge: 'pt', label: 'Brazilian Portuguese' });
   assert.deepEqual(mapTargetLang('tr'), { lang: 'tr', google: 'tr', edge: 'tr', label: 'Turkish' });
-  for (const code of ['en', 'fr', 'ja', 'ko', 'de', 'es', 'ru', 'vi', 'tr']) {
+  assert.deepEqual(mapTargetLang('th'), { lang: 'th', google: 'th', edge: 'th', label: 'Thai' });
+  for (const code of ['en', 'fr', 'ja', 'ko', 'de', 'es', 'ru', 'vi', 'tr', 'th']) {
     const mapped = mapTargetLang(code);
     assert.equal(mapped.lang, code);
     assert.equal(mapped.google, code);
@@ -1102,6 +1107,8 @@ test('mapTargetLang maps all 12 Powertools languages accurately for Google and E
   assert.equal(mapTargetLang('pt_BR.UTF-8').edge, 'pt');
   assert.equal(mapTargetLang('tr-TR').google, 'tr');
   assert.equal(mapTargetLang('tr_TR.UTF-8').edge, 'tr');
+  assert.equal(mapTargetLang('th-TH').google, 'th');
+  assert.equal(mapTargetLang('th_TH.UTF-8').edge, 'th');
 });
 
 test('maskTechnicalMarkdown and unmaskTechnicalMarkdown are collision-free, preserve $& safely, and audit dropped tokens', () => {
@@ -1174,6 +1181,11 @@ test('shouldSkipTranslation skips empty, code-only, symbol-only, and same-langua
   assert.equal(shouldSkipTranslation('Yapılandırma kontrolü başarıyla tamamlandı.', 'en'), false);
   assert.equal(shouldSkipTranslation('Bu dosya ve komut kontrol edildi.', 'en'), false);
   assert.equal(shouldSkipTranslation("I've checked the proxy config carefully.", 'en'), true);
+
+  // Thai detection: skips Thai prose (even with technical acronyms), translates English/Chinese into Thai
+  assert.equal(shouldSkipTranslation('กำลังตรวจสอบการตั้งค่า API และ JSON สำหรับพร็อกซี', 'th'), true);
+  assert.equal(shouldSkipTranslation('Let us inspect the proxy settings carefully.', 'th'), false);
+  assert.equal(shouldSkipTranslation('กำลังตรวจสอบการตั้งค่าพร็อกซี', 'en'), false);
 });
 
 test('translateGoogleHtml, translateGoogleGtx, and translateMicrosoftEdge format requests properly and unescape HTML once', async () => {
@@ -5024,4 +5036,165 @@ test('PR #196 end-to-end native-host + real createPromptEnhancer wires native-be
     globalThis.fetch = origFetch;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Issue #228: 4-protocol reasoningEffort mapping omits fields on empty/default and formats OpenAI Chat, OpenAI Responses, Anthropic, and Gemini 2.5/3/4 cleanly', async () => {
+  assert.equal(normalizeAiReasoningEffort(''), '');
+  assert.equal(normalizeAiReasoningEffort('  '), '');
+  assert.equal(normalizeAiReasoningEffort('invalid'), '');
+  assert.equal(normalizeAiReasoningEffort(null), '');
+  assert.equal(normalizeAiReasoningEffort('  XHIGH  '), 'xhigh');
+
+  const endpoints = {
+    openai: { protocol: 'openai', baseUrl: 'https://api.openai.com/v1' },
+    responses: { protocol: 'openai-responses', baseUrl: 'https://api.openai.com/v1' },
+    anthropic: { protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1' },
+    gemini: { protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' }
+  };
+
+  // 1. Default / empty reasoningEffort sends ZERO reasoning/thinking parameters on both buildCompletionRequest & buildAgentTurnRequest
+  for (const [key, ep] of Object.entries(endpoints)) {
+    const model = key === 'gemini' ? 'gemini-3-pro' : (key === 'anthropic' ? 'claude-sonnet-4-5' : 'gpt-5');
+    for (const raw of [undefined, '', '   ']) {
+      const compBody = JSON.parse(buildCompletionRequest({ endpoint: ep, model, prompt: 'hi', reasoningEffort: raw }).init.body);
+      const turnBody = JSON.parse(buildAgentTurnRequest({ endpoint: ep, model, messages: [{ role: 'user', content: 'hi' }], reasoningEffort: raw }).init.body);
+      for (const body of [compBody, turnBody]) {
+        assert.equal(Object.hasOwn(body, 'reasoning_effort'), false, `${key}: default must omit reasoning_effort`);
+        assert.equal(Object.hasOwn(body, 'reasoning'), false, `${key}: default must omit reasoning`);
+        assert.equal(Object.hasOwn(body, 'thinking'), false, `${key}: default must omit thinking`);
+        assert.equal(body.generationConfig?.thinkingConfig, undefined, `${key}: default must omit thinkingConfig`);
+      }
+    }
+  }
+
+  // 2. OpenAI Chat (`openai`): reasoning_effort across none/low/medium/high/xhigh (+ ultra -> xhigh)
+  for (const [effort, expected] of [['none', 'none'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['ultra', 'xhigh']]) {
+    const turnBody = JSON.parse(buildAgentTurnRequest({
+      endpoint: endpoints.openai,
+      model: 'gpt-5.4',
+      messages: [{ role: 'user', content: 'hi' }],
+      reasoningEffort: effort
+    }).init.body);
+    assert.equal(turnBody.reasoning_effort, expected);
+    const compBody = JSON.parse(buildCompletionRequest({
+      endpoint: endpoints.openai,
+      model: 'gpt-5.4',
+      prompt: 'hi',
+      reasoningEffort: effort
+    }).init.body);
+    assert.equal(compBody.reasoning_effort, expected);
+  }
+
+  // 3. OpenAI Responses (`openai-responses`): reasoning: { effort }
+  for (const [effort, expected] of [['none', 'none'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh']]) {
+    const turnBody = JSON.parse(buildAgentTurnRequest({
+      endpoint: endpoints.responses,
+      model: 'gpt-5.4',
+      messages: [{ role: 'user', content: 'hi' }],
+      reasoningEffort: effort
+    }).init.body);
+    assert.deepEqual(turnBody.reasoning, { effort: expected });
+  }
+
+  // 4. Anthropic (`anthropic`): disabled on 'none', enabled with budget_tokens + strict max_tokens > budget_tokens + omitted temperature on thinking levels
+  const anthNone = JSON.parse(buildAgentTurnRequest({
+    endpoint: endpoints.anthropic,
+    model: 'claude-sonnet-4-5',
+    messages: [{ role: 'user', content: 'hi' }],
+    maxTokens: 2048,
+    temperature: 0.3,
+    reasoningEffort: 'none'
+  }).init.body);
+  assert.deepEqual(anthNone.thinking, { type: 'disabled' });
+  assert.equal(anthNone.max_tokens, 2048);
+  assert.equal(anthNone.temperature, 0.3);
+
+  for (const [effort, expectedBudget] of [['low', 4096], ['medium', 10000], ['high', 24000], ['xhigh', 48000]]) {
+    const anthBody = JSON.parse(buildAgentTurnRequest({
+      endpoint: endpoints.anthropic,
+      model: 'claude-sonnet-4-5',
+      messages: [{ role: 'user', content: 'hi' }],
+      maxTokens: 4096,
+      temperature: 0.7,
+      reasoningEffort: effort
+    }).init.body);
+    assert.deepEqual(anthBody.thinking, { type: 'enabled', budget_tokens: expectedBudget });
+    assert.ok(anthBody.max_tokens > expectedBudget, `Anthropic max_tokens (${anthBody.max_tokens}) must exceed budget_tokens (${expectedBudget})`);
+    assert.equal(Object.hasOwn(anthBody, 'temperature'), false, 'Anthropic must omit temperature when thinking is enabled');
+  }
+  const anthHighCap = JSON.parse(buildAgentTurnRequest({
+    endpoint: endpoints.anthropic,
+    model: 'claude-opus-4-5',
+    messages: [{ role: 'user', content: 'hi' }],
+    maxTokens: 64000,
+    reasoningEffort: 'xhigh'
+  }).init.body);
+  assert.equal(anthHighCap.max_tokens, 64000, 'Higher explicit maxTokens is preserved');
+
+  // 5. Gemini 3 / 4 models use thinkingLevel (and thinkingBudget: 0 for 'none')
+  for (const model of ['gemini-3-pro', 'gemini-3.1-pro-preview', 'models/gemini-3-flash', 'gemini-4-neon']) {
+    const gNone = JSON.parse(buildAgentTurnRequest({
+      endpoint: endpoints.gemini,
+      model,
+      messages: [{ role: 'user', content: 'hi' }],
+      reasoningEffort: 'none'
+    }).init.body);
+    assert.deepEqual(gNone.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+
+    for (const [effort, expectedLevel] of [['low', 'LOW'], ['medium', 'MEDIUM'], ['high', 'HIGH'], ['xhigh', 'HIGH']]) {
+      const gBody = JSON.parse(buildAgentTurnRequest({
+        endpoint: endpoints.gemini,
+        model,
+        messages: [{ role: 'user', content: 'hi' }],
+        reasoningEffort: effort
+      }).init.body);
+      assert.deepEqual(gBody.generationConfig.thinkingConfig, { thinkingLevel: expectedLevel });
+    }
+  }
+
+  // 6. Gemini 2.5 and other Gemini models use thinkingBudget
+  for (const [effort, expectedBudget] of [['none', 0], ['low', 2048], ['medium', 8192], ['high', 16384], ['xhigh', 32768]]) {
+    const g25 = JSON.parse(buildAgentTurnRequest({
+      endpoint: endpoints.gemini,
+      model: 'gemini-2.5-pro',
+      messages: [{ role: 'user', content: 'hi' }],
+      reasoningEffort: effort
+    }).init.body);
+    assert.deepEqual(g25.generationConfig.thinkingConfig, { thinkingBudget: expectedBudget });
+  }
+
+  // 7. End-to-end forwarding through completeAgentTurn & completeText
+  let capturedTurnBody = null;
+  const turnRes = await completeAgentTurn({
+    protocol: 'openai-responses',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-test-effort',
+    model: 'gpt-5.4',
+    messages: [{ role: 'user', content: 'hi' }],
+    reasoningEffort: 'high',
+    stream: false,
+    fetcher: async (_url, init) => {
+      capturedTurnBody = JSON.parse(init.body);
+      return makeJsonResponse({ id: 'resp_effort', status: 'completed', output_text: 'ok', usage: { input_tokens: 10, output_tokens: 5 } });
+    }
+  });
+  assert.equal(turnRes.ok, true);
+  assert.deepEqual(capturedTurnBody.reasoning, { effort: 'high' });
+
+  let capturedTextBody = null;
+  const textRes = await completeText({
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    apiKey: 'gk-test-effort',
+    model: 'gemini-2.5-pro',
+    prompt: 'hi',
+    reasoningEffort: 'medium',
+    fetcher: async (_url, init) => {
+      capturedTextBody = JSON.parse(init.body);
+      return makeJsonResponse({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] });
+    }
+  });
+  assert.equal(textRes, 'ok');
+  assert.deepEqual(capturedTextBody.generationConfig.thinkingConfig, { thinkingBudget: 8192 });
+  assert.deepEqual(resolveProtocolReasoningParams('openai', 'gpt-5', 'medium'), { reasoning_effort: 'medium' });
 });

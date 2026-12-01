@@ -224,6 +224,20 @@ Chaque réglage s'applique en temps réel dans **Powertools -> Paramètres** et 
 
 ## Historique des versions
 
+### v2.20.0-beta.4
+
+**Nouveautés (Préversion Bêta)**
+- `subagent` Fait évoluer le sélecteur `Modèle d'exécution` des sous-agents vers un sélecteur à trois colonnes fournisseur / modèle / niveau de réflexion, prenant en charge la configuration du niveau de réflexion des modèles de fournisseurs personnalisés sur les quatre protocoles (OpenAI / Responses / Anthropic / Gemini) en lisant d'abord les métadonnées de capacité de l'API puis en filtrant les niveaux disponibles par famille de modèle en cas d'absence (#228, merci @huangjinbo)
+- `browser` Ajoute dans Améliorations des conversations et de la saisie l'option désactivée par défaut `Aperçu HTML local dans le navigateur intégré (Beta)`, accessible à côté de la barre d'adresse du navigateur intégré, dans le menu contextuel des fichiers `.html` et en validant un chemin local dans la barre d'adresse, afin d'afficher localement un fichier HTML et les ressources du même dossier via une route loopback protégée par un jeton aléatoire de 128 bits (#233, merci @meruchan0623)
+- `stats` Ajoute au graphique du compteur de vitesse une courbe de taux de succès du cache par requête (0%–100%) ainsi que deux valeurs de légende en bas ; les noms de modèles longs ne masquent plus les numéros d'ordre et le graphique repasse automatiquement à une courbe unique en l'absence de données de cache (PR #230, merci @qimengdunjia)
+- `translate` Ajoute une option partagée `Langue cible` (par défaut `Suivre la langue de l'interface`) pour la traduction de la réflexion et la traduction automatique des titres des nouvelles conversations, avec choix d'une langue cible distincte et isolation indépendante du cache (PR #221, merci @Aegisir)
+- `motion` Ajoute sous macOS dans Lueur et animations une option de plafond `Fréquence d'images des animations` (par défaut `Suivre l'écran`, choix 15 / 24 / 30 / 45 / 60 FPS) qui cadence uniformément les animations d'état et la sphère 3D de progression afin de réduire l'utilisation GPU sur les écrans à fréquence élevée (PR #226, merci @F1yingWhite)
+
+**Améliorations et compatibilité**
+- `chat` Intègre les améliorations de la PR #219 : le repli automatique des blocs de réflexion de la conversation principale et des cartes MCP utilise désormais un gestionnaire React `onClick` sans propagation et met en pause l'analyse tant qu'un panneau flottant visible est ouvert ; ajoute la sous-option `Moment du repli` sous le repli automatique MCP (par défaut `Replier une fois terminé`, option `Replier immédiatement`, tout en préservant les cartes en attente de confirmation, en erreur ou dépliées manuellement ; merci @soaringmz)
+- `compat` Ignore uniformément les nœuds `[data-agy-ext-root]` dans les MutationObserver et analyseurs DOM principaux (`native-ui` / `native-beta-ai` / `native-i18n`, ainsi que `[translate="no"]` dans i18n) pour assurer la cohabitation sûre des extensions compagnes de la communauté (merci @holoiallo)
+- Inclut tous les changements stables de `v2.19.5` (thaï et 16 devises mondiales PR #232, synchronisation prudente des quotas en arrière-plan #231 et unification de la typographie et des graisses dans les paramètres #225)
+
 ### v2.20.0-beta.3
 
 **Nouveautés (Préversion Bêta)**
@@ -244,6 +258,16 @@ Chaque réglage s'applique en temps réel dans **Powertools -> Paramètres** et 
 
 **Corrections**
 - Inclut tous les correctifs de `v2.19.3` (`sync --disable` et sérialisation des instantanés #180, suivi de quota des modèles sans tarif #182, et `waitMs: 0`/`async: true` ainsi que la protection en cas de `cwd` omis pour les sous-agents #183)
+
+### v2.19.5
+
+**Nouveautés**
+- `i18n` Ajoute le thaï (`ไทย`, 13e langue d'interface), couvrant les menus natifs, la page des paramètres, les comptes à rebours et la détection d'omission de la traduction de la réflexion (PR #232, merci @EEMEEMMEEx)
+- `pricing` Étend l'affichage des taux de change en temps réel à 16 devises mondiales (`USD`, `CNY`, `HKD`, `TWD`, `EUR`, `GBP`, `JPY`, `KRW`, `THB`, `SGD`, `CAD`, `AUD`, `BRL`, `TRY`, `VND`, `RUB`), avec formatage automatique sans décimales pour `JPY`/`KRW`/`VND` et compatibilité descendante avec les anciens caches `fx-rate.json` (étendu à partir de PR #232, merci @EEMEEMMEEx)
+
+**Corrections**
+- `quota` Resserre la politique de synchronisation des quotas en arrière-plan : le sondage périodique, la synchronisation en fin de tour et l'ouverture normale d'Aperçu lisent désormais uniquement le cache local du `language_server` client sans déclencher automatiquement `forceRefresh: true` en arrière-plan ; arrête le sondage en arrière-plan lorsque les affichages de quota et le changement automatique de compte sont désactivés et que le panneau est fermé ; ajoute un délai de refroidissement de 30 secondes pour l'actualisation manuelle et de 5 minutes pour la vérification du changement automatique en cas d'épuisement (#231, merci @xCube007)
+- `ui` Unifie la hiérarchie de taille de police, de graisse et d'interligne entre les lignes principales des paramètres, les titres de sous-tiroirs, les libellés de curseurs et les descriptions, afin d'éviter que les libellés secondaires n'apparaissent plus gras que les lignes parentes ou tassés sur macOS et d'autres plateformes (#225, merci @inkcoalw-arch)
 
 ### v2.19.4
 

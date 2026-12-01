@@ -224,6 +224,20 @@ Alle Einstellungen greifen sofort unter **Powertools -> Einstellungen** und werd
 
 ## Changelog
 
+### v2.20.0-beta.4
+
+**Neue Funktionen (Beta-Vorabversion)**
+- `subagent` Erweitert das `Ausführungsmodell` für Subagenten zu einer dreispaltigen Auswahl für Anbieter / Modell / Denkstufe und unterstützt die Konfiguration der Denkstufe für benutzerdefinierte Anbietermodelle über alle vier Protokolle (OpenAI / Responses / Anthropic / Gemini); dabei werden zuerst API-Fähigkeitsmetadaten ausgewertet und bei deren Fehlen die verfügbaren Stufen anhand der Modellfamilie gefiltert (#228, danke an @huangjinbo)
+- `browser` Ergänzt unter Unterhaltungs- und Eingabeerweiterungen den standardmäßig deaktivierten Schalter `Lokale HTML-Vorschau im integrierten Browser (Beta)` mit Einstiegen neben der Adressleiste des integrierten Browsers, im Kontextmenü von `.html`-Dateien sowie über lokale Pfade in der Adressleiste; lokale HTML-Dateien und Ressourcen im selben Verzeichnis werden über eine durch ein zufälliges 128-Bit-Token abgesicherte Loopback-Route angezeigt (#233, danke an @meruchan0623)
+- `stats` Ergänzt das Liniendiagramm der Geschwindigkeitsanzeige um eine Kurve für die Cache-Trefferquote pro Anfrage (0%–100%) sowie doppelte Legendenwerte am unteren Rand; lange Modellnamen überdecken keine laufenden Nummern mehr, und ohne Cache-Daten fällt das Diagramm automatisch auf eine einzelne Kurve zurück (PR #230, danke an @qimengdunjia)
+- `translate` Fügt für die Denkprozess-Übersetzung und die automatische Übersetzung neuer Unterhaltungstitel die gemeinsame Option `Zielsprache` hinzu (standardmäßig `Oberflächensprache folgen`), sodass eine eigene Zielsprache mit getrennt isoliertem Übersetzungs-Cache gewählt werden kann (PR #221, danke an @Aegisir)
+- `motion` Ergänzt unter macOS im Bereich Leuchteffekte & Bewegung die Option `Bildrate für Animationen` (standardmäßig `An Bildschirm anpassen`, wahlweise 15 / 24 / 30 / 45 / 60 FPS), die Statusanimationen und die 3D-Fortschrittskugel einheitlich drosselt, um die GPU-Last auf Displays mit hoher Bildwiederholrate zu senken (PR #226, danke an @F1yingWhite)
+
+**Verbesserungen & Kompatibilität**
+- `chat` Übernimmt Verbesserungen aus PR #219: das automatische Einklappen von Denkblöcken im Hauptchat und MCP-Karten nutzt nun nicht blasenbildende React-`onClick`-Handler und pausiert das Scannen, solange sichtbare Overlays geöffnet sind; unter dem automatischen Einklappen von MCP-Karten kommt die Unteroption `Einklappzeitpunkt` hinzu (Standard `Nach Abschluss einklappen`, optional `Sofort einklappen`; wartende, fehlerhafte und manuell geöffnete Karten bleiben stets geschützt, danke an @soaringmz)
+- `compat` Ignoriert `[data-agy-ext-root]`-Knoten einheitlich in den zentralen MutationObservern und DOM-Scannern (`native-ui` / `native-beta-ai` / `native-i18n`, sowie `[translate="no"]` in i18n), damit Begleiterweiterungen der Community sicher koexistieren können (danke an @holoiallo)
+- Enthält alle stabilen Änderungen aus `v2.19.5` (Thailändisch und 16 globale Währungen PR #232, konservative Kontingentsynchronisierung im Hintergrund #231 sowie vereinheitlichte Typografie und Schriftstärken auf der Einstellungsseite #225)
+
 ### v2.20.0-beta.3
 
 **Neue Funktionen (Beta-Vorabversion)**
@@ -244,6 +258,16 @@ Alle Einstellungen greifen sofort unter **Powertools -> Einstellungen** und werd
 
 **Fehlerbehebungen**
 - Enthält alle Korrekturen aus `v2.19.3` (`sync --disable` & Snapshot-Serialisierung #180, Kontingenterfassung unbepreister Modelle #182 sowie `waitMs: 0`/`async: true` & Schutz bei ausgelassenem `cwd` für Subagenten #183)
+
+### v2.19.5
+
+**Neue Funktionen**
+- `i18n` Fügt Thailändisch (`ไทย`, 13. Oberflächensprache) hinzu und deckt native Menüs, die Einstellungsseite, Countdowns sowie die Spracherkennung zum Überspringen der Denkprozess-Übersetzung ab (PR #232, danke an @EEMEEMMEEx)
+- `pricing` Erweitert die Live-Wechselkursanzeige auf 16 globale Währungen (`USD`, `CNY`, `HKD`, `TWD`, `EUR`, `GBP`, `JPY`, `KRW`, `THB`, `SGD`, `CAD`, `AUD`, `BRL`, `TRY`, `VND`, `RUB`), formatiert `JPY`/`KRW`/`VND` automatisch ohne Nachkommastellen und bleibt abwärtskompatibel zu bestehenden `fx-rate.json`-Caches (erweitert auf Basis von PR #232, danke an @EEMEEMMEEx)
+
+**Fehlerbehebungen**
+- `quota` Verschärft die Richtlinie für die Kontingentsynchronisierung im Hintergrund: periodisches Hintergrund-Polling, Synchronisierungen nach Gesprächsrunden und das normale Öffnen der Übersicht lesen nur noch den lokalen `language_server`-Cache des Clients, ohne im Hintergrund automatisch `forceRefresh: true` auszulösen; das Hintergrund-Polling stoppt, wenn Kontingentanzeigen und automatischer Kontowechsel deaktiviert sind und das Panel geschlossen ist; ergänzt eine 30-Sekunden-Abkühlzeit für manuelles Aktualisieren sowie eine 5-Minuten-Abkühlzeit für die Verifizierung beim automatischen Kontowechsel nach Erschöpfung (#231, danke an @xCube007)
+- `ui` Vereinheitlicht Schriftgröße, Schriftstärke und Zeilenabstand über Hauptzeilen der Einstellungen, Unterbereich-Titel, Schieberegler-Beschriftungen und Beschreibungstexte hinweg, sodass Unterpunkte auf macOS und anderen Plattformen nicht mehr fetter als übergeordnete Zeilen oder gedrängt wirken (#225, danke an @inkcoalw-arch)
 
 ### v2.19.4
 

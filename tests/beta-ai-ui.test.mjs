@@ -1534,24 +1534,32 @@ test('MutationObserver ignores mutations inside contenteditable elements while o
   const editableChild = h('p', {}, 'Typing...');
   const editorTrue = h('div', { contenteditable: 'true', role: 'textbox' }, editableChild);
   const editorEmptyAttr = h('div', { contenteditable: '' }, h('span', {}, 'Bare attr'));
+  const extChild = h('span', {}, 'Companion plugin text');
+  const extRoot = h('div', { 'data-agy-ext-root': 'true' }, extChild);
   const normalNode = h('div', { className: 'conversation-step' }, 'Step');
   document.body.appendChild(editorTrue);
   document.body.appendChild(editorEmptyAttr);
+  document.body.appendChild(extRoot);
   document.body.appendChild(normalNode);
 
   const controller = api.mountBetaAi(env);
   assert.equal(moInstances.length, 1);
   assert.equal(timers.pendingCount(), 0);
 
-  // Mutations on or inside contenteditable="true" or contenteditable="" MUST be ignored
+  // Mutations on or inside contenteditable="true", contenteditable="", or [data-agy-ext-root] MUST be ignored
   moInstances[0].trigger([{ target: editorTrue }]);
   moInstances[0].trigger([{ target: editableChild }]);
   moInstances[0].trigger([{ target: editableChild.firstChild }]);
   moInstances[0].trigger([{ target: editorEmptyAttr }]);
   moInstances[0].trigger([{ target: editorEmptyAttr.firstChild }]);
+  moInstances[0].trigger([{ target: extRoot }]);
+  moInstances[0].trigger([{ target: extChild }]);
+  moInstances[0].trigger([{ target: extChild.firstChild }]);
+  moInstances[0].trigger([{ type: 'childList', target: document.body, addedNodes: [extRoot], removedNodes: [] }]);
+  moInstances[0].trigger([{ type: 'childList', target: document.body, addedNodes: [], removedNodes: [extRoot] }]);
   assert.equal(timers.pendingCount(), 0);
 
-  // Mutation outside contenteditable schedules debounced sync
+  // Mutation outside ignored subtrees schedules debounced sync
   moInstances[0].trigger([{ target: normalNode }]);
   assert.equal(timers.pendingCount(), 1);
 
@@ -2779,4 +2787,101 @@ test('enhancer RPC omits history by default, honors context opt-out, and stays d
   await h.finish(beforeDisable, 'Stale response');
   assert.equal(h.editor.textContent, 'Inspect the login redirect.');
   assert.equal(h.getButton(), null);
+});
+
+test('betaTranslateTargetLang decouples thinking & inline activity translation from UI language, preserves UI pill locale, and reuses LRU cache on switch back', async () => {
+  const harness = createHarness({
+    enabled: true,
+    language: 'zh-CN',
+    betaTranslateTargetLang: 'ja',
+    betaThinkingTranslate: true,
+    betaActivityTranslate: true,
+    betaThinkingDisplay: 'replace',
+    betaThinkingTrigger: 'auto',
+    betaThinkingEngine: 'free'
+  }, { useFakeIO: true, useFakeTimers: true });
+  const { h, document, api, env, ioInstances, timers, requests, flushMicrotasks } = harness;
+
+  const trigger = h('button', { 'data-testid': 'thinking-collapsible-trigger', 'aria-expanded': 'true' }, 'Thought for 2s');
+  const nativeMd = h('div', { 'data-markdown-root': 'true' }, h('p', null, 'Checking authentication flow carefully.'));
+  const stepSpan = h('span', { title: 'Inspecting token cache' }, 'Inspecting token cache');
+  const summarySpan = h('span', { className: 'truncate', title: 'Run tests \u00b7 Exited with code 2' }, 'Run tests \u00b7 Exited with code 2');
+  const jaNativeSpan = h('span', { title: '設定ファイルを確認しています' }, '設定ファイルを確認しています');
+
+  const convView = h('div', { 'data-testid': 'conversation-view' },
+    h('div', null, trigger, h('div', null, nativeMd)),
+    h('div', { 'data-testid': 'step-plan' },
+      h('div', { 'data-testid': 'step-plan-item' }, stepSpan),
+      h('div', { 'data-testid': 'step-plan-item' }, jaNativeSpan)
+    ),
+    h('button', { 'aria-expanded': 'false' }, summarySpan)
+  );
+  document.body.appendChild(convView);
+
+  harness.setRequestHandler((method, params) => {
+    if (method === 'beta.translateThinking') {
+      return { ok: true, text: `[${params.targetLang}] ${params.text}`, cached: false, skipped: false, engineUsed: 'free' };
+    }
+    if (method === 'beta.translateBatch') {
+      return {
+        ok: true,
+        engineUsed: 'free',
+        results: (params.texts || []).map(t => ({ text: `[${params.targetLang}] ${t}`, cached: false, skipped: false }))
+      };
+    }
+    return { ok: true };
+  });
+
+  const controller = api.mountBetaAi(env);
+  controller.sync();
+  const io = ioInstances[0];
+  assert.equal(io.observed.has(jaNativeSpan), false, 'Native Japanese step should be skipped when targetLang is ja');
+
+  io.trigger(nativeMd, true);
+  io.trigger(stepSpan, true);
+  io.trigger(summarySpan, true);
+  timers.advance(60);
+  await flushMicrotasks();
+
+  const thinkingReqs = requests.filter(r => r.method === 'beta.translateThinking');
+  const batchReqs = requests.filter(r => r.method === 'beta.translateBatch');
+  assert.equal(thinkingReqs.length, 1);
+  assert.equal(thinkingReqs[0].params.targetLang, 'ja');
+  assert.equal(batchReqs.length, 1);
+  assert.equal(batchReqs[0].params.targetLang, 'ja');
+
+  // Translated thinking body and inline activity follow targetLang (ja), while UI toggle pill stays in UI language (zh-CN)
+  const translateRoot = convView.querySelector('[data-agy-translate-root="thinking"]');
+  assert.match(translateRoot.querySelector('.agy-beta-translate-body').textContent, /\[ja\] Checking authentication flow carefully\./);
+  assert.equal(translateRoot.querySelector('[data-testid="agy-thinking-translate-toggle"]').textContent, '原文');
+  assert.equal(stepSpan.textContent, '[ja] Inspecting token cache');
+  assert.equal(summarySpan.textContent, '[ja] Run tests - 終了コード 2');
+
+  // Switch betaTranslateTargetLang to '' (follow UI language -> zh-CN): re-translates thinking & inline items
+  harness.setOptions({ betaTranslateTargetLang: '' });
+  controller.sync();
+  io.trigger(stepSpan, true);
+  io.trigger(summarySpan, true);
+  io.trigger(jaNativeSpan, true);
+  timers.advance(60);
+  await flushMicrotasks();
+
+  assert.equal(requests.filter(r => r.method === 'beta.translateThinking').length, 2);
+  assert.equal(requests.filter(r => r.method === 'beta.translateThinking')[1].params.targetLang, 'zh-CN');
+  assert.match(translateRoot.querySelector('.agy-beta-translate-body').textContent, /\[zh-CN\] Checking authentication flow carefully\./);
+  assert.equal(summarySpan.textContent, '[zh-CN] Run tests - 退出码 2');
+
+  // Switch back to 'ja': hits frontend LRU cache synchronously with 0 new RPCs
+  const thinkingCountBefore = requests.filter(r => r.method === 'beta.translateThinking').length;
+  const batchCountBefore = requests.filter(r => r.method === 'beta.translateBatch').length;
+  harness.setOptions({ betaTranslateTargetLang: 'ja' });
+  controller.sync();
+  timers.advance(60);
+  await flushMicrotasks();
+  assert.equal(requests.filter(r => r.method === 'beta.translateThinking').length, thinkingCountBefore);
+  assert.equal(requests.filter(r => r.method === 'beta.translateBatch').length, batchCountBefore);
+  assert.match(translateRoot.querySelector('.agy-beta-translate-body').textContent, /\[ja\] Checking authentication flow carefully\./);
+  assert.equal(summarySpan.textContent, '[ja] Run tests - 終了コード 2');
+
+  controller.dispose();
 });
