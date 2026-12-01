@@ -1418,6 +1418,13 @@ test('runCodexAppServer streams deltas, tracks delta usage/compaction/cacheHit, 
               send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'session ' + msg.params.threadId + ' is archived; run codex unarchive' } });
               return;
             }
+            send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: {
+              threadId: msg.params.threadId, turnId: 'previous_turn',
+              tokenUsage: {
+                last: { inputTokens: 400, cachedInputTokens: 100, outputTokens: 5, totalTokens: 405 },
+                total: { inputTokens: 9000, cachedInputTokens: 4000, outputTokens: 100, totalTokens: 9100 }
+              }
+            } });
             send({
               jsonrpc: '2.0',
               id: msg.id,
@@ -1439,8 +1446,16 @@ test('runCodexAppServer streams deltas, tracks delta usage/compaction/cacheHit, 
           if (msg.method === 'turn/start') {
             const tid = msg.params.threadId;
             const turnId = 'turn_001';
-            send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } });
-            send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: tid, turnId } });
+            const startMessages = [
+              { jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } },
+              { jsonrpc: '2.0', method: 'turn/started', params: { threadId: tid, turnId } }
+            ];
+            if (mode === 'reroute' || mode === 'reroute-strict') {
+              startMessages.push({ jsonrpc: '2.0', method: 'model/rerouted', params: { threadId: tid, turnId, fromModel: 'gpt-6.2-astra', toModel: 'gpt-6.2-sol', reason: 'capacity' } });
+            }
+            // Deliver the start response and immediate notifications in one write.
+            process.stdout.write(startMessages.map(message => JSON.stringify(message) + '\\n').join(''));
+            if (mode === 'reroute-strict') return;
 
             if (mode === 'post-start-fail') {
               setTimeout(() => {
@@ -1449,20 +1464,17 @@ test('runCodexAppServer streams deltas, tracks delta usage/compaction/cacheHit, 
               return;
             }
 
-            if (mode === 'reroute' || mode === 'reroute-strict') {
-              send({ jsonrpc: '2.0', method: 'model/rerouted', params: { threadId: tid, turnId, fromModel: 'gpt-6.2-astra', toModel: 'gpt-6.2-sol', reason: 'capacity' } });
-              if (mode === 'reroute-strict') {
-                return;
-              }
-            }
-
             setTimeout(() => {
               send({ jsonrpc: '2.0', method: 'item/started', params: { threadId: tid, turnId, item: { id: 'rs_1', type: 'reasoning' } } });
               send({ jsonrpc: '2.0', method: 'item/reasoning/textDelta', params: { threadId: tid, turnId, itemId: 'rs_1', delta: 'Inspecting files...' } });
               send({ jsonrpc: '2.0', method: 'item/started', params: { threadId: tid, turnId, item: { id: 'cmd_1', type: 'commandExecution', command: '/bin/zsh -lc "npm test"' } } });
               send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: tid, turnId, item: { id: 'cmd_1', type: 'commandExecution', command: '/bin/zsh -lc "npm test"', exitCode: 0, aggregatedOutput: 'PASS', durationMs: 42 } } });
               send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: tid, turnId, item: { id: 'fc_1', type: 'fileChange', changes: [{ path: 'src/app.js', diff: '@@ -1 +1,2 @@\\n-old\\n+new\\n+extra' }] } } });
-              send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId: tid, turnId, tokenUsage: { modelContextWindow: 258400, last: { inputTokens: 10000, cachedInputTokens: 6000, outputTokens: 120, totalTokens: 10120 }, total: { inputTokens: 10000, cachedInputTokens: 6000, outputTokens: 120, totalTokens: 10120 } } } });
+              const last = { inputTokens: 10000, cachedInputTokens: 6000, outputTokens: 120, totalTokens: 10120 };
+              const total = mode === 'archived-resume'
+                ? { inputTokens: 20000, cachedInputTokens: 10500, outputTokens: 260, totalTokens: 20260 }
+                : last;
+              send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId: tid, turnId, tokenUsage: { modelContextWindow: 258400, last, total } } });
               send({ jsonrpc: '2.0', method: 'thread/compacted', params: { threadId: tid, turnId } });
               // Commentary item must NOT become finalText; final_answer item MUST become finalText
               send({ jsonrpc: '2.0', method: 'item/started', params: { threadId: tid, turnId, item: { id: 'msg_comment', type: 'agentMessage', phase: 'commentary' } } });
@@ -1551,6 +1563,10 @@ test('runCodexAppServer streams deltas, tracks delta usage/compaction/cacheHit, 
     const archivedRecorded = JSON.parse(archivedRes.text);
     assert.ok(archivedRecorded.requests.some(r => r.method === 'thread/unarchive'));
     assert.equal(archivedRes.threadId, 'thr_archived_009');
+    assert.deepEqual(archivedRes.usage, {
+      inputTokens: 11000, cachedInputTokens: 6500, outputTokens: 160, reasoningTokens: 0, totalTokens: 11160
+    }, 'resume replay supplies only the baseline for the current turn');
+    assert.equal(archivedRes.firstRequestCacheHitRate, 0.6);
 
     // Reroute default (transparent warning) vs strictModel: true (hard fail)
     const reroutedRes = await runCodexAppServer({

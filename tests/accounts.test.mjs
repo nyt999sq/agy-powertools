@@ -4558,7 +4558,7 @@ test('Settings keeps saved Codex effort visible on catalog fallback, warns on un
     ]
   };
 
-  const runningWorker = {
+  const workerDetail = {
     sessionId: 'codex_live_stall_1',
     backend: 'codex',
     role: 'Codex Reviewer',
@@ -4569,18 +4569,24 @@ test('Settings keeps saved Codex effort visible on catalog fallback, warns on un
     reroutedFrom: 'gpt-6.2-sol',
     reasoningEffort: 'max',
     status: 'running',
+    phase: 'thinking',
+    activeAction: 'Preparing',
+    startedAt: 1000,
+    updatedAt: 2000,
+    durationMs: 195_000,
+    usage: { inputTokens: 1200, cachedInputTokens: 600, outputTokens: 80, totalTokens: 1280 },
+    turns: [{ id: 't1', prompt: 'Audit repo', steps: [{ index: 1, thinking: 'Checking...', text: '', toolCalls: [] }], status: 'running' }]
+  };
+  const runningWorker = {
+    sessionId: workerDetail.sessionId,
+    status: 'running',
     phase: 'tool',
     activeAction: 'Running: npm test',
     stalled: true,
     silentMs: 195_000,
     stallWarning: 'No new events for 195s (phase: tool, action: Running: npm test)',
     worktreePath: '/tmp/worktrees/codex_live_stall_1',
-    changeAudit: { passed: false, changedFiles: ['a.js'], outOfScopeFiles: ['a.js'], reasons: ['Files modified outside allowedFiles: a.js'] },
-    startedAt: 1000,
-    updatedAt: 2000,
-    durationMs: 195_000,
-    usage: { inputTokens: 1200, cachedInputTokens: 600, outputTokens: 80, totalTokens: 1280 },
-    turns: [{ id: 't1', prompt: 'Audit repo', steps: [{ index: 1, thinking: 'Checking...', text: '', toolCalls: [] }], status: 'running' }]
+    changeAudit: { passed: false, changedFiles: ['a.js'], outOfScopeFiles: ['a.js'], reasons: ['Files modified outside allowedFiles: a.js'] }
   };
 
   const ui = createPanelHarness(
@@ -4596,10 +4602,10 @@ test('Settings keeps saved Codex effort visible on catalog fallback, warns on un
     {
       onChange: patch => changes.push(patch),
       externalWorkers: () => ({ codex: codexCatalog, active: [runningWorker], recent: [] }),
-      externalWorkerDetail: id => (id === 'codex_live_stall_1' ? runningWorker : null),
+      externalWorkerDetail: id => (id === 'codex_live_stall_1' ? workerDetail : null),
       listExternalWorkers: async () => ({ ok: true, enabled: true, codex: codexCatalog, providers: [], activeWorkers: [runningWorker], recentWorkers: [] }),
       getExternalWorkerStatus: async () => ({ active: [runningWorker], recent: [] }),
-      getExternalWorkerDetail: async id => ({ ok: true, session: id === 'codex_live_stall_1' ? runningWorker : null })
+      getExternalWorkerDetail: async id => ({ ok: true, session: id === 'codex_live_stall_1' ? workerDetail : null })
     }
   );
 
@@ -4625,14 +4631,32 @@ test('Settings keeps saved Codex effort visible on catalog fallback, warns on un
   const wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'codex_live_stall_1' });
   const liveNode = ui.find(wsTree, 'agy-subws-live-status');
   assert.ok(liveNode);
-  assert.ok(ui.collectText(liveNode).includes('Running: npm test'), 'Live status should display activeAction');
+  assert.match(ui.collectText(liveNode), /正在执行工具… Running: npm test/);
   const stallNode = ui.find(wsTree, 'agy-subws-stall-warning');
   assert.ok(stallNode);
-  assert.ok(ui.collectText(stallNode).includes('195s'));
+  assert.equal(ui.collectText(stallNode), runningWorker.stallWarning);
   assert.ok(ui.collectText(ui.find(wsTree, 'agy-subws-rerouted-badge')).includes('rerouted -> gpt-6.1-sol'));
   assert.ok(ui.find(wsTree, 'agy-subws-worktree-badge'));
   assert.ok(ui.find(wsTree, 'agy-subws-audit-warning'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(wsTree)), false);
+});
+
+test('Subagent workspace clears a cached stall and action after progress resumes or the worker finishes', () => {
+  const detail = {
+    sessionId: 'codex_recovered', status: 'running', phase: 'tool', activeAction: 'Old action',
+    stalled: true, silentMs: 200_000, stallWarning: 'Old warning', turns: [{ prompt: 'Cached conversation' }]
+  };
+  for (const status of ['running', 'completed']) {
+    const summary = { sessionId: detail.sessionId, status, phase: 'thinking', activeAction: '' };
+    const ui = createPanelHarness(null, { externalSubagents: true }, {
+      externalWorkerDetail: () => detail,
+      externalWorkers: () => status === 'running' ? { active: [summary] } : { recent: [summary] }
+    });
+    const tree = ui.renderSubagentWorkspace({ initialSessionId: detail.sessionId });
+    assert.equal(ui.collectText(ui.find(tree, 'agy-subws-prompt-0')), 'Cached conversation');
+    assert.equal(ui.find(tree, 'agy-subws-stall-warning'), null);
+    assert.doesNotMatch(ui.collectText(tree), /Old action|Old warning/);
+  }
 });
 
 test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Collapsible, Native User Bubble, and Escape handling work cleanly', () => {

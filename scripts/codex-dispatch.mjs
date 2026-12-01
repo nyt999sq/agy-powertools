@@ -208,7 +208,7 @@ export function formatUsageText() {
     '  --effort <level>          Codex reasoning effort (low, medium, high, xhigh, max)',
     '  --cwd <dir>               Working directory (defaults to current directory)',
     '  --role <label>            Display role label in Powertools UI panels',
-    '  --permission <mode>       read-only | workspace-write | full-access',
+    '  --permission <mode>       read-only | workspace-write | workspace-exec',
     '  --isolation <mode>        none (default, zero worktree overhead) | worktree (detached)',
     '  --keep-worktree           Keep detached worktree even when no files changed',
     '  --allowed-files <a,b>     Report out-of-scope edits in changeAudit',
@@ -383,7 +383,7 @@ export async function runDispatchCli(argv = process.argv.slice(2), deps = {}) {
       else writeErr('Error: stop requires a sessionId\n');
       return { exitCode: 2, result: errRes };
     }
-    const result = service.abortWorker(sessionId);
+    const result = service.abortWorker({ sessionId });
     if (flags.json) {
       writeOut(JSON.stringify(result, null, 2) + '\n');
     } else if (result?.ok) {
@@ -521,6 +521,9 @@ export async function runDispatchCli(argv = process.argv.slice(2), deps = {}) {
       onProgress
     });
 
+    if (result?.permissionClamped === true && !flags.quiet && !flags.json) {
+      writeErr(`[codex-dispatch] Requested permission was reduced to ${result.effectivePermission} by the limit in Settings.\n`);
+    }
     if (flags.json) {
       writeOut(JSON.stringify(result, null, 2) + '\n');
     } else if (result?.ok) {

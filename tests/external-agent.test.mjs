@@ -15,9 +15,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { completeText } from '../lib/ai-provider.mjs';
-import { parseDispatchArgs, runDispatchCli } from '../scripts/codex-dispatch.mjs';
+import { formatUsageText, parseDispatchArgs, runDispatchCli } from '../scripts/codex-dispatch.mjs';
 import {
   computeLineDiffStats,
   computeTelemetrySnapshot,
@@ -3570,6 +3570,10 @@ test('lightweight isolation defaults to zero-worktree with changeAudit/allowedFi
   git(['commit', '-m', 'init']);
   // Pre-existing dirty change in main workspace must work seamlessly in default isolation="none"
   writeFileSync(join(repoDir, 'preexisting-dirty.txt'), 'dirty\n', 'utf8');
+  writeFileSync(join(repoDir, 'other.txt'), 'v0\n');
+  writeFileSync(join(repoDir, ' other.txt'), 'v0\n');
+  writeFileSync(join(repoDir, 'untracked.txt'), 'v0\n');
+  writeFileSync(join(repoDir, 'removed.txt'), 'v0\n');
 
   writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
     externalSubagents: true,
@@ -3614,19 +3618,22 @@ test('lightweight isolation defaults to zero-worktree with changeAudit/allowedFi
     assert.equal(realpathSync(cwd), realpathSync(repoDir));
     writeFileSync(join(cwd, 'allowed.txt'), 'v2\n', 'utf8');
     writeFileSync(join(cwd, 'other.txt'), 'v2\n', 'utf8');
+    writeFileSync(join(cwd, ' other.txt'), 'v2\n');
+    writeFileSync(join(cwd, 'untracked.txt'), 'v2\n');
+    rmSync(join(cwd, 'removed.txt'));
   };
   const noneRes = await svc.runWorker({
     prompt: 'Edit files directly',
     cwd: repoDir,
     permission: 'workspace-write',
-    allowedFiles: ['allowed.txt']
+    allowedFiles: ['allowed.txt', ' other.txt']
   });
   assert.equal(noneRes.ok, true, noneRes.error);
   assert.equal(noneRes.isolation, 'none');
   assert.equal(noneRes.worktreePath, undefined);
   assert.equal(noneRes.changeAudit.passed, false);
-  assert.deepEqual(noneRes.changeAudit.changedFiles, ['allowed.txt', 'other.txt']);
-  assert.deepEqual(noneRes.changeAudit.outOfScopeFiles, ['other.txt']);
+  assert.deepEqual(noneRes.changeAudit.changedFiles, [' other.txt', 'allowed.txt', 'other.txt', 'removed.txt', 'untracked.txt']);
+  assert.deepEqual(noneRes.changeAudit.outOfScopeFiles, ['other.txt', 'removed.txt', 'untracked.txt']);
   assert.equal(git(['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree ')).length, 1);
 
   // 2. Opt-in isolation='worktree' with NO changes -> detached HEAD, zero new branches, auto-cleaned
@@ -3664,6 +3671,42 @@ test('lightweight isolation defaults to zero-worktree with changeAudit/allowedFi
   assert.deepEqual(git(['branch', '--list']).split('\n').map(s => s.replace(/^\*\s*/, '').trim()).filter(Boolean), ['main']);
   // Cleanup preserved worktree before t.after removes repo
   spawnSync('git', ['worktree', 'remove', '--force', seenDirtyWtCwd], { cwd: repoDir, shell: false });
+
+  for (const [isolation, edit, keepWorktree] of [
+    ['none', true, false],
+    ['worktree', true, false],
+    ['worktree', false, false],
+    ['worktree', false, true]
+  ]) {
+    await t.test(`failed worker audit (isolation=${isolation}, edit=${edit}, keepWorktree=${keepWorktree})`, async () => {
+      let workerCwd;
+      actionOnRun = cwd => {
+        workerCwd = cwd;
+        if (edit) writeFileSync(join(cwd, 'other.txt'), 'v3\n');
+        throw new Error('Worker failed after starting');
+      };
+      const result = await svc.runWorker({ prompt: 'Audit a failure', cwd: repoDir, isolation, keepWorktree, allowedFiles: ['allowed.txt'] });
+      assert.equal(result.ok, false);
+      assert.match(result.error, /Worker failed after starting/);
+      const { sessionId } = result;
+      const disk = JSON.parse(readFileSync(join(dataDir, 'external-workers', 'sessions', `${sessionId}.json`), 'utf8'));
+      const recent = svc.getWorkerStatus({ sessionId }).recent.find(row => row.sessionId === sessionId);
+      for (const record of [result, recent, disk]) {
+        assert.equal(record.status, 'failed');
+        assert.equal(record.isolation, isolation);
+        assert.deepEqual(record.changeAudit.changedFiles, edit ? ['other.txt'] : []);
+        assert.deepEqual(record.changeAudit.outOfScopeFiles, edit ? ['other.txt'] : []);
+        assert.equal(record.changeAudit.passed, !edit);
+        assert.deepEqual(record.changeAudit, result.changeAudit);
+        if (isolation === 'worktree' && (edit || keepWorktree)) {
+          assert.equal(realpathSync(record.worktreePath), realpathSync(workerCwd));
+        } else {
+          assert.equal(Object.hasOwn(record, 'worktreePath'), false);
+        }
+      }
+      assert.equal(existsSync(workerCwd), isolation === 'none' || edit || keepWorktree);
+    });
+  }
 });
 
 test('scripts/codex-dispatch.mjs non-MCP CLI binds parentConversationId via active-context, enforces configured Codex catalog, and supports models/ask/run/status/stop', async t => {
@@ -3746,6 +3789,7 @@ test('scripts/codex-dispatch.mjs non-MCP CLI binds parentConversationId via acti
   };
 
   const cliEnv = {};
+  assert.match(formatUsageText(), /--permission <mode>\s+read-only \| workspace-write \| workspace-exec\n/);
 
   // 1. models --json
   const bModels = makeBuffers();
@@ -3788,4 +3832,88 @@ test('scripts/codex-dispatch.mjs non-MCP CLI binds parentConversationId via acti
   const askRes = await runDispatchCli(['ask', '--data-dir', dataDir, '--cwd', ws, '--json', 'Quick check'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bAsk.stdout, stderr: bAsk.stderr });
   assert.equal(askRes.exitCode, 0);
   assert.equal(JSON.parse(bAsk.getOut()).text, 'CLI:Quick check');
+
+  for (const mode of [[], ['--quiet'], ['--json']]) {
+    const buf = makeBuffers();
+    const run = await runDispatchCli(['run', '--data-dir', dataDir, '--cwd', ws, '--permission', 'workspace-exec', ...mode, 'Check permissions'], {
+      service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: buf.stdout, stderr: buf.stderr
+    });
+    assert.equal(run.exitCode, 0);
+    assert.equal(run.result.permissionClamped, true);
+    assert.equal(run.result.effectivePermission, 'read-only');
+    if (!mode.length) {
+      assert.match(buf.getErr(), /permission[^\n]*read-only[^\n]*Settings/i);
+    } else {
+      assert.doesNotMatch(buf.getErr(), /permission/i);
+    }
+  }
+});
+
+test('codex-dispatch stop writes a cross-process abort marker and preserves the interrupted worker audit', async t => {
+  const started = Promise.withResolvers();
+  const { cwd, dataDir, service, readSession } = makeDirectWorkerFixture(t, {
+    permission: 'workspace-write',
+    completeAgentTurnFn: async ({ signal }) => {
+      writeFileSync(join(cwd, 'partial.txt'), 'partial edit\n');
+      started.resolve();
+      await delay(5000, null, { signal });
+      return { ok: true, text: 'Worker completed without receiving the stop' };
+    }
+  });
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd }).status, 0);
+  const sessionId = 'ext_dispatch_stop';
+  const cleanup = new AbortController();
+  const worker = service.runWorker({
+    initialSessionId: sessionId, prompt: 'Wait for stop', cwd, allowedFiles: ['allowed.txt'], signal: cleanup.signal
+  });
+  try {
+    await Promise.race([started.promise, worker]);
+    assert.equal(readSession(sessionId).status, 'running');
+    const stop = spawnSync(process.execPath, ['scripts/codex-dispatch.mjs', 'stop', sessionId, '--json', '--data-dir', dataDir], {
+      encoding: 'utf8', timeout: 5000
+    });
+    assert.equal(stop.status, 0, stop.stderr || stop.stdout);
+    const result = JSON.parse(stop.stdout);
+    assert.equal(result.ok, true);
+    assert.equal(result.inProcess, false);
+    const marker = JSON.parse(readFileSync(join(dataDir, 'external-workers', 'abort', `${sessionId}.abort`), 'utf8'));
+    assert.equal(marker.sessionId, sessionId);
+    assert.equal(marker.byPid, stop.pid);
+
+    const aborted = await worker;
+    assert.equal(aborted.ok, false);
+    assert.equal(aborted.status, 'aborted');
+    assert.equal(aborted.isolation, 'none');
+    assert.deepEqual(aborted.changeAudit.changedFiles, ['partial.txt']);
+    assert.deepEqual(aborted.changeAudit.outOfScopeFiles, ['partial.txt']);
+    assert.equal(aborted.changeAudit.passed, false);
+    for (const record of [readSession(sessionId), service.getWorkerStatus({ sessionId }).worker]) {
+      assert.equal(record.status, 'aborted');
+      assert.equal(record.isolation, 'none');
+      assert.equal(Object.hasOwn(record, 'worktreePath'), false);
+      assert.deepEqual(record.changeAudit, aborted.changeAudit);
+    }
+  } finally {
+    cleanup.abort();
+    await worker;
+  }
+});
+
+test('getSessionDetail reports a stall from the last event only while a session is running', t => {
+  const { dataDir, sessionPath } = makeDirectWorkerFixture(t);
+  const sessionId = 'ext_stall_detail';
+  const path = sessionPath(sessionId);
+  mkdirSync(join(dataDir, 'external-workers', 'sessions'), { recursive: true });
+  const nowMs = 1_000_000;
+  const service = createExternalAgentService({ dataDir, now: () => nowMs });
+  const record = { sessionId, status: 'running', phase: 'tool', activeAction: 'Read file', lastEventAt: nowMs - 195_000, updatedAt: nowMs };
+  writeFileSync(path, JSON.stringify(record));
+  const { session } = service.getSessionDetail({ sessionId });
+  assert.equal(session.stalled, true);
+  assert.equal(session.silentMs, 195_000);
+  assert.match(session.stallWarning, /195s.*Read file/);
+  for (const patch of [{ lastEventAt: nowMs }, { status: 'completed' }]) {
+    writeFileSync(path, JSON.stringify({ ...record, ...patch }));
+    assert.equal(Object.hasOwn(service.getSessionDetail({ sessionId }).session, 'stalled'), false);
+  }
 });
