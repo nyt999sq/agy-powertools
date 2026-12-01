@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import net from 'node:net';
@@ -9,6 +9,7 @@ import { createAccountsStore } from '../lib/accounts.mjs';
 import { renderAuxPaneHtml, startSidecarWebUi } from '../lib/sidecar-ui.mjs';
 import { getLocalePack, SUPPORTED_LANGUAGES } from '../lib/locales/index.mjs';
 import { startNativeIntegration } from '../lib/native-host.mjs';
+import { scheduleRelaunchWithDebugPort } from '../lib/launcher.mjs';
 
 const FORBIDDEN_DOTS = /[\u00b7\u2022\u2027\u30fb]/u;
 
@@ -348,8 +349,23 @@ test('renderAuxPaneHtml includes relaunchBlocked copy across the tested language
 
 test('native-ui resets switchingInProgress on manualRestartRequired across switch, completeAdd, autoSwitch, proxy relaunch, and 20s safety timeout', async () => {
   const source = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
-  const timeouts = [];
+  const timeouts = [], intervals = [];
   const notifications = [];
+  const draftStorage = new Map();
+  let editorMounted = false;
+  let quotaUnavailable = false;
+  let pendingSyncReply = null;
+  let syncCalls = 0;
+  let waitForReply = false;
+  let giveReply;
+  const editor = {
+    textContent: '',
+    __lexicalEditor: {
+      update(cb) { cb(); },
+      getEditorState: () => ({ _nodeMap: new Map([['root', { selectEnd: () => ({ insertText: text => { editor.textContent = text; } }) }]]) })
+    }
+  };
+  const card = { querySelector: () => editor };
   let switchReply = {
     ok: true,
     relaunching: false,
@@ -408,6 +424,7 @@ test('native-ui resets switchingInProgress on manualRestartRequired across switc
     querySelectorAll: () => []
   });
   const body = makeEl('body');
+  const customizations = { isConnected: true, nextSibling: null, parentElement: { insertBefore(node) { node.isConnected = true; } } };
   let capturedEnv = null;
 
   const ctx = vm.createContext({
@@ -419,16 +436,23 @@ test('native-ui resets switchingInProgress on manualRestartRequired across switc
       createElement: tag => makeEl(tag),
       addEventListener() {},
       removeEventListener() {},
-      querySelector: () => null,
-      querySelectorAll: () => []
+      querySelector: selector => selector === 'a[href="/customizations"]' ? customizations
+        : (editorMounted && selector.startsWith('.surface-composer-card ') ? editor : null),
+      querySelectorAll: selector => editorMounted && selector === '.surface-composer-card' ? [card] : []
     },
     window: { addEventListener() {}, removeEventListener() {} },
     location: { pathname: '/c/conv-fallback' },
+    localStorage: {
+      getItem: key => draftStorage.get(key) || null,
+      setItem: (key, value) => draftStorage.set(key, value),
+      removeItem: key => draftStorage.delete(key)
+    },
     AbortController,
-    React: { createElement: () => null, Fragment: 'fragment', useSyncExternalStore: (_, g) => g() },
-    ReactDOM: { createRoot: () => ({ render() {}, unmount() {} }) },
+    React: { createElement: (type, props, ...children) => ({ type, props, children }), Fragment: 'fragment', useSyncExternalStore: (_, g) => g(), useEffect: fn => fn() },
+    ReactDOM: { createRoot: () => ({ render(el) { if (typeof el?.type === 'function') el.type(el.props || {}); }, unmount() {} }) },
     HC: () => null,
-    __agyPanels: env => { capturedEnv = env; return { dispose() {} }; },
+    um: () => payload => { notifications.push(payload); },
+    __agyPanels: env => { capturedEnv = env; return { Sidebar: () => null, dispose() {} }; },
     __agyInitialSettings: { enabled: true, multiAccount: true, autoSwitchAccount: false, proxyEnabled: true, proxyUrl: 'http://127.0.0.1:7897', language: 'zh-CN' },
     __agyNativeAdapter: {
       wrap: el => el,
@@ -436,12 +460,12 @@ test('native-ui resets switchingInProgress on manualRestartRequired across switc
       executionState: () => ({ conversationId: 'conv-fallback', status: 1 }),
       runningConversationIds: () => [],
       capabilities: () => ({ email: capEmail, name: 'User', model: 'Claude Opus 5.5' }),
-      notify: payload => { notifications.push(payload); },
       startAccountLogin: async () => { capEmail = 'c@example.com'; },
       service: () => ({
-        retrieveUserQuotaSummary: async () => ({
-          response: { groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', remainingFraction: 0.8, resetTimeMs: Date.now() + 3600_000 }] }] }
-        })
+        retrieveUserQuotaSummary: async () => {
+          if (quotaUnavailable) throw new Error('quota offline');
+          return { response: { groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', remainingFraction: 0.8, resetTimeMs: Date.now() + 3600_000 }] }] } };
+        }
       }),
       setEnabled() {}, setStageUpdates() {}, setEfficientIO() {}, setContextLimit() {}, setSidebarProjectLimit() {},
       dispose() {}
@@ -464,6 +488,10 @@ test('native-ui resets switchingInProgress on manualRestartRequired across switc
           });
         } else if (msg.method === 'proxy.relaunch') {
           ctx.__agyPowertoolsReceive(msg.id, proxyRelaunchReply);
+        } else if (msg.method === 'accounts.syncActive' && pendingSyncReply) {
+          syncCalls += 1;
+          assert.equal(msg.snapshot.email, capEmail);
+          ctx.__agyPowertoolsReceive(msg.id, pendingSyncReply);
         } else if (msg.method === 'accounts.list' || msg.method === 'accounts.syncActive' || msg.method === 'accounts.refreshLocalQuotas') {
           ctx.__agyPowertoolsReceive(msg.id, {
             ok: true,
@@ -476,7 +504,8 @@ test('native-ui resets switchingInProgress on manualRestartRequired across switc
         } else if (msg.method === 'accounts.prepareAdd') {
           ctx.__agyPowertoolsReceive(msg.id, { ok: true, prevCredHash: 'H_a' });
         } else if (msg.method === 'accounts.switch') {
-          ctx.__agyPowertoolsReceive(msg.id, switchReply);
+          if (waitForReply) giveReply = () => ctx.__agyPowertoolsReceive(msg.id, switchReply);
+          else ctx.__agyPowertoolsReceive(msg.id, switchReply);
         } else if (msg.method === 'accounts.completeAdd') {
           ctx.__agyPowertoolsReceive(msg.id, completeAddReply);
         } else {
@@ -485,7 +514,7 @@ test('native-ui resets switchingInProgress on manualRestartRequired across switc
       });
     },
     MutationObserver: class { observe() {} disconnect() {} },
-    setInterval: () => 1,
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
     clearInterval: () => {},
     setTimeout: (fn, ms) => {
       const item = { id: timeouts.length + 1, fn, ms, cleared: false };
@@ -539,6 +568,59 @@ test('native-ui resets switchingInProgress on manualRestartRequired across switc
   const afterSafety = await capturedEnv.refreshAccountQuotas();
   assert.equal(afterSafety.ok, true, '20s safety timer must reset switchingInProgress if Antigravity stayed open');
 
+  // The switch can take longer than the normal ten-second RPC timeout. Do not
+  // release the busy state or misrepresent a structured failure as success.
+  waitForReply = true;
+  editorMounted = true;
+  editor.textContent = 'unsent draft';
+  const timerStart = timeouts.length;
+  const switchPending = capturedEnv.switchAccount('acct-b');
+  await Promise.resolve();
+  assert.equal(typeof giveReply, 'function');
+  assert.equal(timeouts.slice(timerStart).some(t => t.ms === 90000 && !t.cleared), true);
+  assert.equal(timeouts.slice(timerStart).some(t => t.ms === 20000), false);
+  assert.equal((await capturedEnv.refreshAccountQuotas()).synced, false);
+  await assert.rejects(() => capturedEnv.switchAccount('acct-b'), /正在切换/);
+  switchReply = { ok: false, error: 'worker-not-ready' };
+  giveReply();
+  await assert.rejects(switchPending, /worker-not-ready/);
+  assert.equal((await capturedEnv.refreshAccountQuotas()).ok, true);
+  assert.equal(JSON.parse([...draftStorage.values()][0])['conv:conv-fallback'].text, 'unsent draft');
+
+  // With quota offline we still check the desktop identity against the worker receipt.
+  waitForReply = false;
+  quotaUnavailable = true;
+  capEmail = 'b@example.com';
+  switchReply = { ok: true, relaunching: true, switchPending: true, activeId: 'acct-a', account: { id: 'acct-b', email: capEmail }, accounts: [
+    { id: 'acct-a', email: 'a@example.com' }, { id: 'acct-b', email: capEmail }
+  ] };
+  await capturedEnv.switchAccount('acct-b');
+  const restartNotice = notifications.findLast(item => item.tag === 'agy-account-switch');
+  assert.match(restartNotice.message, /启动后将确认/);
+  assert.equal(notifications.some(item => item.tag === 'agy-account-switch-confirmed'), false);
+  timeouts.findLast(t => t.ms === 20000 && !t.cleared).fn();
+  pendingSyncReply = { activeId: 'acct-b', accounts: switchReply.accounts, canRecordQuota: true, confirmedQuotaEmail: capEmail };
+  intervals.find(item => item.ms === 2000).fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(syncCalls, 1);
+  assert.equal(ctx.__agyPowertools.accounts.activeId, 'acct-b');
+  assert.ok(notifications.some(item => item.tag === 'agy-account-switch-confirmed'));
+  assert.equal(draftStorage.size, 1, 'the initiating renderer must keep the backup');
+
+  // The new renderer has no conversation snapshot yet. The route is the stable draft key.
+  ctx.__agyPowertools.dispose();
+  editor.textContent = '';
+  editorMounted = false;
+  const restartTimers = timeouts.length;
+  vm.runInContext(source, ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  const draftTimers = timeouts.slice(restartTimers).filter(t => t.ms === 600 || t.ms === 2200);
+  draftTimers[0].fn();
+  assert.equal(draftStorage.size, 1, 'an editor that has not mounted cannot consume a draft');
+  editorMounted = true;
+  draftTimers[1].fn();
+  assert.equal(editor.textContent, 'unsent draft');
+  assert.equal(draftStorage.size, 0);
   ctx.__agyPowertools.dispose();
 });
 
@@ -1320,5 +1402,107 @@ test('Issues #141, #145 & PR #143: native-host exposes proxy autoRelaunchState a
     await stop?.();
     globalThis.fetch = fetchBefore;
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('native-host owns the account switch lock through preflight and relaunch, then unlocks on worker failure', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-host-verified-switch-'));
+  const dataDir = join(root, 'plugin-data');
+  const profile = join(root, 'profile');
+  const exe = join(root, 'Antigravity.exe');
+  const portFile = join(profile, 'DevToolsActivePort');
+  const origin = 'https://127.0.0.1:5055';
+  const fetchBefore = globalThis.fetch;
+  const accountsPath = join(dataDir, 'accounts.json');
+  const first = { exists: true, email: 'one@example.test', hash: '111111111111', refreshHash: 'aaaaaaaaaaaa' };
+  const second = { exists: true, email: 'two@example.test', hash: '222222222222', refreshHash: 'bbbbbbbbbbbb' };
+  const accountsVault = {
+    backend: 'win32-credman', supported: true,
+    inspectSaved: id => id === 'acct-b' ? second : first,
+    inspectActive: () => first,
+    saveActiveTo: () => ({ ...first, ok: true }),
+    restoreToActive: () => assert.fail('only the worker can restore a Windows credential')
+  };
+  const replies = new Map();
+  const requests = [];
+  let stop, receiveEvent, finishVerify, verifiedStart;
+  const env = { ANTIGRAVITY_USER_DATA_DIR: profile, ANTIGRAVITY_LS_ADDRESS: 'old-ls', ANTIGRAVITY_AGENTAPI_EXE: join(root, 'resources', 'bin', 'language_server.exe') };
+  try {
+    mkdirSync(dataDir);
+    mkdirSync(profile);
+    writeFileSync(exe, 'fixture');
+    writeFileSync(portFile, '12345\n');
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ enabled: true, multiAccount: true }));
+    writeFileSync(accountsPath, JSON.stringify({ activeId: 'acct-a', accounts: [
+      { id: 'acct-a', email: first.email, credHash: first.hash, refreshHash: first.refreshHash },
+      { id: 'acct-b', email: second.email, credHash: second.hash, refreshHash: second.refreshHash }
+    ] }));
+    globalThis.fetch = async () => ({ json: async () => [{ id: 'win', type: 'page', title: 'Antigravity', url: origin + '/c/a', webSocketDebuggerUrl: 'ws://127.0.0.1:12345/devtools/page/a' }] });
+    const started = new Promise(resolve => { verifiedStart = resolve; });
+    stop = startNativeIntegration({
+      dataDir, portFile, home: root, env, platform: 'win32', wsl: false, accountsVault,
+      parseSessionData: () => ({}), onStatus: () => {}, discover: async () => [],
+      scheduleRelaunch: opts => {
+        assert.equal(opts.env, env);
+        const spawned = [];
+        const requested = scheduleRelaunchWithDebugPort({
+          ...opts,
+          spawnProcess(cmd, args) { spawned.push({ cmd, args }); return { unref() {} }; }
+        });
+        assert.equal(requested.launchMethod, 'node-worker');
+        assert.equal(spawned.some(s => /wscript/i.test(s.cmd) || s.args.some(a => /\.vbs$/i.test(String(a)))), false);
+        requests.push(JSON.parse(readFileSync(requested.jobPath, 'utf8')));
+        return requested;
+      },
+      verifyRelaunch: scheduled => new Promise(resolve => {
+        finishVerify = result => resolve({ ...scheduled, ...result });
+        verifiedStart?.();
+      }),
+      connect: async () => ({
+        socket: { addEventListener() {}, close() {} },
+        onEvent(cb) { receiveEvent = cb; },
+        async send(method, params) {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } };
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script' };
+          if (params?.expression?.startsWith('globalThis.__agyPowertoolsReceive?.(')) {
+            vm.runInNewContext(params.expression, { __agyPowertoolsReceive: (id, data) => replies.set(id, data) });
+          }
+          return { result: { value: false } };
+        }
+      })
+    });
+    await stop.ready;
+    await receiveEvent({ method: 'Runtime.executionContextCreated', params: { context: { id: 7, origin, auxData: { isDefault: true, frameId: 'frame' } } } });
+    const rpc = async (id, method, payload = {}) => {
+      await receiveEvent({ method: 'Runtime.bindingCalled', params: { name: '__agyPowertoolsHost', executionContextId: 7, payload: JSON.stringify({ id, method, ...payload }) } });
+      return replies.get(id);
+    };
+    const firstAttempt = rpc(1, 'accounts.switch', { accountId: 'acct-b' });
+    await started;
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].credentialSwitch.accountId, 'acct-b');
+    assert.equal(requests[0].target, exe);
+    const getState = () => JSON.parse(readFileSync(accountsPath, 'utf8'));
+    const pendingId = getState().pendingSwitch.switchId;
+    assert.equal(requests[0].credentialSwitch.switchId, pendingId);
+    assert.match((await rpc(2, 'proxy.relaunch', { force: true })).error, /正在切换账号或重启/);
+    assert.match((await rpc(3, 'accounts.switch', { accountId: 'acct-a' })).error, /正在切换账号或重启/);
+    assert.equal(getState().pendingSwitch.switchId, pendingId);
+    finishVerify({ scheduled: false, confirmed: false, reason: 'relaunch-blocked' });
+    assert.match((await firstAttempt).error, /relaunch-blocked/);
+    assert.equal(getState().pendingSwitch, null);
+
+    let waitForSecond;
+    const startedAgain = new Promise(resolve => { waitForSecond = resolve; });
+    verifiedStart = waitForSecond;
+    const secondAttempt = rpc(4, 'accounts.switch', { accountId: 'acct-b' });
+    await startedAgain;
+    finishVerify({ scheduled: true, confirmed: true });
+    assert.equal((await secondAttempt).switchPending, true);
+    assert.equal(requests.length, 2);
+  } finally {
+    await stop?.();
+    globalThis.fetch = fetchBefore;
+    rmSync(root, { recursive: true, force: true });
   }
 });

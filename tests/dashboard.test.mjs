@@ -41,6 +41,23 @@ test('model effort variants aggregate with catalog entries and preserve unpriced
  assert.equal(summarizeRequests([{model:'x',timestampMs:1,inputTokens:1}],{start:0,end:2}).cost,null);
 });
 
+test('summarizeRequests filters by usage source within the existing date range', () => {
+  const requests = [
+    { id: 'desktop', timestampMs: 1, inputTokens: 10, source: 'app' },
+    { id: 'cli', timestampMs: 2, inputTokens: 20, source: 'cli' },
+    { id: 'legacy', timestampMs: 3, inputTokens: 30 },
+    { id: 'excluded', timestampMs: 4, inputTokens: 40, source: 'cli' }
+  ];
+  const range = { start: 0, end: 4, match: r => r.timestampMs < 4 };
+  const all = summarizeRequests(requests, range, [], { source: 'all' });
+  const app = summarizeRequests(requests, range, [], { source: 'app' });
+  const cli = summarizeRequests(requests, range, [], { source: 'cli' });
+  assert.deepEqual(all.requests.map(r => r.id), ['desktop', 'cli', 'legacy']);
+  assert.deepEqual(app.requests.map(r => r.id), ['desktop', 'legacy']);
+  assert.deepEqual(cli.requests.map(r => r.id), ['cli']);
+  assert.deepEqual([all.tokens, app.tokens, cli.tokens], [60, 40, 20]);
+});
+
 test('membership style uses explicit native tier identity and never guesses Ultra multipliers',()=>{
  assert.deepEqual(subscriptionIdentity({name:'Google AI Ultra',id:'g1-ultra-tier'}),{family:'ultra',multiplier:null,style:'ultra',label:'Google AI Ultra',id:'g1-ultra-tier'});
  assert.equal(subscriptionIdentity({name:'Google AI Pro'}).family,'pro');

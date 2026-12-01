@@ -224,6 +224,70 @@ Alle Einstellungen greifen sofort unter **Powertools -> Einstellungen** und werd
 
 ## Changelog
 
+### v2.20.0-beta.3
+
+**Neue Funktionen (Beta-Vorabversion)**
+- `composer` Fügt beim Einfügen lokaler Dateien über 20 MB aus dem OS-Dateimanager native Dateireferenzen ein, unterstützt das gemischte Einfügen mehrerer Dateien unterschiedlicher Größe, bewahrt Zielentwürfe bei Chatwechseln während des Hochladens, schließt Diff-Kommentarfelder aus und meldet Verbindungsabbrüche (adaptiert und gehärtet aus PR #211, danke an @MayIHaveK)
+- `chat` Ergänzt unter Unterhaltungserweiterungen zwei standardmäßig deaktivierte Schalter: `Denkblöcke automatisch erweitern` (hält Denkblöcke im Hauptchat während und nach der Generierung geöffnet und respektiert manuelles Einklappen) sowie `Abgeschlossene MCP-Toolkarten automatisch einklappen` (klappt abgeschlossene native MCP-Toolkarten ein, ohne laufende, auf Freigabe wartende, fehlerhafte oder manuell geöffnete Karten anzutasten; #218, danke an @soaringmz)
+- `sidebar` Ergänzt unter Seitenleiste & Layout den standardmäßig deaktivierten Schalter `Erstellungsdatum in Seitenleistentiteln anzeigen`, der ein gedämpftes `MM-DD`-Präfix in Tabellenziffern gleicher Schriftgröße anzeigt, doppelte Projektnamen in gruppierten Zeilen oder Zeilen mit nativem Untertitel ausblendet und gekürzte Projektnamen nur bei ungruppierten Zeilen ohne nativen Untertitel anhängt, ohne gespeicherte Titel zu ändern (adaptiert und verfeinert aus PR #216, danke an @xiaojinlucky)
+
+**Fehlerbehebungen**
+- Enthält alle Korrekturen aus `v2.19.4` (Windows-Update-Fallback auf Live-Renderer bei `/health`-Zeitlimit mit anschließender PID-Prüfung PR #213, PowerShell-`ConstrainedLanguage`-Installations- und Tresordiagnose #210 sowie Animation der 3D-Fortschrittskugel bei aktivierter OS-Einstellung für reduzierte Bewegung #215)
+
+### v2.20.0-beta.2
+
+**Neue Funktionen (Beta-Vorabversion)**
+- `analytics` Ordnet Desktop- (`App`) und `agy`-CLI-Quellen (`CLI`) über lokale, zwischengespeicherte, SSH- und synchronisierte Nutzungsereignisse hinweg zu; blendet Quellenfilter und Zeilenabzeichen automatisch ein, sobald CLI-Einträge vorliegen, und ergänzt unter Telemetrie & Fortschritt den Schalter `Antigravity-CLI-Nutzung einbeziehen` (standardmäßig aktiv, berechnet Kontingent-Checkpoints beim Umschalten neu; #208, danke an @zxc1518343069)
+- `accounts` Ergänzt im Dialog „Konto hinzufügen“ einen manuellen OAuth-Autorisierungscode-Fallback über den nativen `authService`-Autorisierungscode-Modus mit direkter Code- oder Callback-URL-Einfügung und Wiederherstellung des aktiven Anmeldestatus beim Abbrechen (#195, danke an @xinjiajuan)
+- `beta-ai` Ergänzt unter Erweitert (Beta) eine standardmäßig deaktivierte Prompt-Optimierung im Eingabefeld (`Alt+Shift+E`) über vorhandene benutzerdefinierte Anbieter mit Ein-Klick-Wiederherstellung des Entwurfs, gehärtet durch Geheimnis-Schwärzung vor dem Kürzen über alle Felder, einen unabhängigen standardmäßig deaktivierten Schalter für den jüngsten Gesprächsverlauf, groß-/kleinschreibungsunabhängige `.env*`- und begrenzte Symlink-Prüfungen sowie Fail-Closed-SSH-Behandlung (adaptiert und gehärtet aus PR #196, danke an @nyt999sq)
+- `office-preview` Ergänzt unter Unterhaltungserweiterungen eine standardmäßig deaktivierte Office-Vorschau (Beta) zur Offline-Anzeige von `.xlsx`, `.csv`, `.tsv` und `.docx` in nativen Datei-Tabs und im Sidecar (Tabellensuche, Seitennummerierung, Gliederung, Zoom und Auszug-Anhängen), gehärtet durch inerte Offscreen-Allowlist-Bereinigung vor dem DOM-Einhängen, doppelte ZIP-Header- und tatsächliche Entpack-Byte-Limits sowie hostseitige Arbeitsbereichs-Stammverzeichnisprüfung (adaptiert und gehärtet aus PR #164, danke an @we1jia)
+
+**Fehlerbehebungen**
+- Enthält alle Korrekturen aus `v2.19.3` (`sync --disable` & Snapshot-Serialisierung #180, Kontingenterfassung unbepreister Modelle #182 sowie `waitMs: 0`/`async: true` & Schutz bei ausgelassenem `cwd` für Subagenten #183)
+
+### v2.19.4
+
+**Fehlerbehebungen**
+- `updates` Behebt falsche Rollbacks bei In-App-Updates unter Windows, wenn die `/health`-Prüfung des Kandidaten-Sidecars das Zeitlimit überschreitet: Prüft als Fallback Version, Bundle-Fingerabdruck und Betriebsbereitschaft des laufenden Renderers über Loopback-CDP und verifiziert vor sowie nach der Prüfung, dass dieselbe Kandidaten-Sidecar-PID und Identität weiterhin aktiv sind (abgeleitet aus PR #213 mit anschließender PID-Prüfung, danke an @xiaojinlucky)
+- `windows` Behebt Fehler von `install.ps1` / `uninstall.ps1` im PowerShell-Modus `ConstrainedLanguage` durch Verwendung von `$env:APPDATA` und `node --version` und ergänzt in `credential-vault` geschwärzte Diagnoseprotokolle sowie konkrete UI-Hinweise, wenn `Add-Type` durch eine ConstrainedLanguage-Richtlinie blockiert wird (#210, danke an @Ceasers)
+- `progress` Hält die Animation der 3D-Aufgabenfortschrittskugel im aktivierten Zustand auch bei aktiver OS-Einstellung für reduzierte Bewegung aufrecht (analog zu #174) und behält die automatische Pause bei Fensterfokusverlust oder Ausblenden bei (#215, danke an @Myoontyee)
+
+### v2.19.3
+
+**Fehlerbehebungen**
+- `sync` Behebt, dass `scripts/sync.mjs` bei Übergabe von `set-dir --disable` oder `add-ssh --disable` sofort eine Synchronisierung ausführte; der Sync-Koordinator verarbeitet lokale Snapshot-Exporte nun seriell und prüft vor der Veröffentlichung erneut Aktivierungsstatus und Konfigurationsversion (#180, danke an @csszyft)
+- `quota` Verhindert das Verwerfen von Anfragen unbepreister Modelle aus Token-Zählern, Anfragezählern und Checkpoints, sodass neu hinzugefügte Modelle keine falsche Remote-Lücken-Erkennung auslösen; Token-Schätzungen bleiben aktiv, während die USD-Hochrechnung pausiert, bis Preise vorliegen (#182, danke an @csszyft)
+- `subagent` Unterstützt `waitMs: 0` und `async: true` in `external_worker_run` für sofortigen nicht-blockierenden Start und Statusabfragen bei serieller MCP-Ausführung und verhindert, dass ein ausgelassenes `cwd` auf das Plugin-Installationsverzeichnis zurückfällt (#183, danke an @GavinYeow123)
+
+### v2.19.2
+
+**Neue Funktionen**
+- `updates` Fügt unter **Einstellungen -> Über** die beiden Update-Kanäle „Stabil“ und „Beta“ mit Vorabversionsvergleich nach SemVer 2.0, kanalgetrennter Cache-Isolierung, Wechsel zurück zu „Stabil“ ohne Downgrade und kompakten Beta-Abzeichen hinzu
+- `progress` Ergänzt unter „Aufgabenfortschritt“ den Unter-Umschalter „3D-Statuskugel anzeigen“ (`progressOrb`), um den 3D-Kugel-Canvas zu deaktivieren und seine Animationsschleife sauber ohne Layout-Verschiebungen zu stoppen (#205, danke an @lkw0831)
+
+**Fehlerbehebungen**
+- `updates` Greift automatisch auf den Betriebssystem-Systemproxy (Windows/macOS/Linux) zurück, wenn der Powertools-Proxy ohne TUN und Umgebungs-Proxys nicht gesetzt sind, und fällt automatisch auf direkte Verbindungen zurück, falls der Systemproxy nicht erreichbar ist (#203, danke an @notsoabstract)
+- `sidebar` Behebt, dass Hover-Antwortvorschaukarten in der Seitenleiste offen hängen bleiben, wenn der Mauszeiger innerhalb von 150ms oder über Nicht-Zeilen-Ziele wegbewegt wird, und ergänzt Pointer-Move-Bereichsprüfungen sowie eine Bereinigung verwaister Karten (#207, danke an @Hibioru421)
+- `sidebar` Behebt, dass „Nativen Vier-Punkte-Spinner ausblenden“ den Spinner der Überwachungsgruppe sowie die Spinner aktiver Unteraufgaben- und Subagenten-Zeilen nicht ausblendete (#202, danke an @foreverchen9)
+- `host` Ergänzt `bundleHash`-Inhalts-Fingerprinting für die Live-Injektion, damit Überschreib-Installationen derselben Version die Benutzeroberfläche sofort ohne Neustart im laufenden Betrieb neu laden
+
+### v2.19.1
+
+**Neue Funktionen**
+- `custom-css` Fügt einen standardmäßig deaktivierten, dauerhaft gespeicherten Editor für benutzerdefiniertes CSS (`custom.css`) mit Hot-Reload sowie einen KI-Prompt-Helfer hinzu (#184 / PR #187, danke an `@csszyft`)
+- `subagent` Ergänzt eine schwebende „Zitieren“-Schaltfläche bei Textauswahl samt Zitat-Chips im Folge-Eingabefeld, native einklappbare Tool-Gruppen, einen 24-Einträge-LRU-Detailcache und eine Schaltfläche zum Leeren abgeschlossener Einträge (PR #185, danke an `@csszyft`)
+- `subagent` Fügt Direct-API-SSE-Streaming über alle 4 Protokolle mit Heartbeat-Timeouts und Wiederholungen sowie automatische Kontextkomprimierung mit Modell-Kontextfenster-Katalog hinzu (PR #185, danke an `@csszyft`)
+- `turn-meta` Zeigt eigenständige manuelle `/compact`-Rundenkosten rechtsbündig unter der Benutzerblase an und filtert leere, fehlgeschlagene oder 429-Generierungen heraus, damit sie Komprimierungsschätzungen nicht verzerren (PR #190, danke an `@csszyft`)
+- `updates` Lokalisiert die Versionshinweise unter **Einstellungen -> Über** in allen 12 Sprachen aus `docs/README_<LANG>.md` mit zweisprachigem Fallback und nicht blockierendem Lazy Loading (PR #198, danke an `@nhattuan612`)
+
+**Fehlerbehebungen**
+- `update` Entkoppelt die versionsübergreifende Paketprüfung (`crossVersion`), zeigt Update-Fehler direkt an statt bei „Wird heruntergeladen...“ hängen zu bleiben, ergänzt `update-worker.log` samt schnellem Abbruch bei abgestürztem Worker und fügt dem Download-Banner eine Schließen-Schaltfläche hinzu (#177, #193, #197 / PR #191, danke an `@jakero`)
+- `subagent` Begrenzt die rechte Powertools-Subagenten-Übersicht und das angedockte Seitenpanel strikt auf die aktive Unterhaltung (automatisches Ausblenden beim Wechsel zu leeren Sitzungen mit sitzungsbezogener Wiederherstellung und Inline-Umschalter „Aktuelle / Alle“), härtet die parallele Zuordnung zu Elternsitzungen ab, behebt Ecken-Clipping bei Benutzerblasen sowie horizontalen Flex-Überlauf und verwendet Inline-SVG-Symbole für „Zitieren“ und „Websuche“
+- `subagent` Behebt die Erkennung des globalen Windows-npm-Shims `codex.exe` inklusive Store-MSIX-ACL-Hinweis (#176 / PR #186, danke an `@GavinYeow123`), entfernt fest verdrahtete `maxTokens`-Obergrenzen mit Schutz gegen leeres Reasoning (PR #178, danke an `@csszyft`), bewahrt Gemini-`thoughtSignature` und native `functionCall.id` samt expliziter `syntheticId`-Kennzeichnung (#181 / PR #194, danke an `@BigApple12138`) und erlaubt direkte `http://`-Endpunkte für eigene KI-Anbieter (#201)
+- `ssh` & `translate` Stellt den fehlenden Export `reconnectSshWindow` in `lib/native-client.js` (#170 / PR #171, danke an `@qimengdunjia`), `useCache`/`kind: 'title'` in `lib/translator.mjs` sowie die Sidecar-Einstellungssynchronisierung wieder her (PR #175, danke an `@everlst`)
+- `accounts` Härtet die Windows-Neustart-Sicherheit ab (Junction-/Reparse-Point-Prüfungen, Quittungsvalidierung, `runSwitchExclusive`-Mutex, Win32-`1168`-Unterscheidung) und erhält ungesendete Eingabeentwürfe beim Kontowechsel-Neustart ohne VBScript (#188 / PR #189, danke an `@csszyft`)
+- `ui` & `i18n` Entfernt doppelte Abschnittsüberschriften in den Beta-Einstellungen („Übersetzung“ / „Assistenz & Agenten“), behebt Flex-Shrink-Clipping in den QuickPopover-Einstellungen sowie Spaltenüberlappungen zwischen Zeitstempel und Modell in der Tabelle „Anfragen“ über alle Sprachen hinweg (PR #199, danke an `@jakero`) und vervollständigt fehlende Übersetzungen der nativen Oberfläche in allen 12 Sprachen (PR #192, danke an `@Assistest`)
+
 ### v2.19.0
 
 **Neue Funktionen**

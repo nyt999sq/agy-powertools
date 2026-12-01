@@ -1,6 +1,6 @@
 {
   "name": "agy-powertools",
-  "version": "2.19.0",
+  "version": "2.20.0-beta.3",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -16,6 +16,7 @@
     "install:local": "node scripts/install.mjs",
     "preview:native": "node scripts/native-preview.mjs",
     "build:calendar": "node scripts/build-calendar.mjs",
+    "build:office": "node scripts/build-office-vendor.mjs",
     "uninstall:local": "node scripts/uninstall.mjs",
     "build:release": "node scripts/build-release.mjs"
   },
@@ -23,6 +24,9 @@
     "react-day-picker": "10.0.2"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "docx-preview": "^0.4.1",
+    "esbuild": "^0.28.2",
+    "jsdom": "^26.1.0",
+    "jszip": "^3.10.2"
   }
 }

@@ -175,6 +175,212 @@ test('detectCodexBinary probes PATH, MSIX, LOCALAPPDATA, macOS/Linux paths, enfo
   assert.equal(linuxRes.fromPath, true);
 });
 
+test('detectCodexBinary resolves native codex.exe from Windows npm shims and APPDATA\\npm fallback without spawning .cmd shims', async () => {
+  clearCodexCaches();
+  const npmPrefix = 'D:\\npm-global';
+  const nestedX64Exe = join(
+    npmPrefix,
+    'node_modules',
+    '@openai',
+    'codex',
+    'node_modules',
+    '@openai',
+    'codex-win32-x64',
+    'vendor',
+    'x86_64-pc-windows-msvc',
+    'bin',
+    'codex.exe'
+  );
+  const probedCommands = [];
+  const shimRes = await detectCodexBinary({
+    force: true,
+    platform: 'win32',
+    arch: 'x64',
+    home: 'C:\\FakeHome',
+    env: { LOCALAPPDATA: 'C:\\FakeLocal', APPDATA: 'C:\\FakeRoaming', PATH: npmPrefix },
+    existsFn: p => p === nestedX64Exe || p === join('C:\\FakeHome', '.codex'),
+    execFn: async (cmd, args) => {
+      probedCommands.push(cmd);
+      if (cmd === 'where.exe') {
+        return { ok: true, exitCode: 0, stdout: `${npmPrefix}\\codex\r\n${npmPrefix}\\codex.cmd\r\n`, stderr: '' };
+      }
+      if (cmd === nestedX64Exe && args[0] === '--version') {
+        return { ok: true, exitCode: 0, stdout: 'codex-cli 0.171.0\n', stderr: '' };
+      }
+      return { ok: false, exitCode: 1, stdout: '', stderr: '' };
+    }
+  });
+  assert.equal(shimRes.available, true);
+  assert.equal(shimRes.path, nestedX64Exe);
+  assert.equal(shimRes.version, '0.171.0');
+  assert.equal(shimRes.source, 'codex-cli');
+  assert.equal(shimRes.fromPath, true);
+  assert.equal(shimRes.hasCodexHome, true);
+  assert.equal(probedCommands.includes(`${npmPrefix}\\codex`), false);
+  assert.equal(probedCommands.includes(`${npmPrefix}\\codex.cmd`), false);
+  assert.equal(probedCommands.includes('powershell.exe'), false);
+
+  // Fallback to %APPDATA%\npm when where.exe finds nothing (hoisted arm64 layout)
+  const hoistedArmExe = join(
+    'C:\\FakeRoaming',
+    'npm',
+    'node_modules',
+    '@openai',
+    'codex-win32-arm64',
+    'vendor',
+    'aarch64-pc-windows-msvc',
+    'bin',
+    'codex.exe'
+  );
+  const appDataRes = await detectCodexBinary({
+    force: true,
+    platform: 'win32',
+    arch: 'arm64',
+    home: 'C:\\FakeHome',
+    env: { LOCALAPPDATA: 'C:\\FakeLocal', APPDATA: 'C:\\FakeRoaming', PATH: 'C:\\Windows\\System32' },
+    existsFn: p => p === hoistedArmExe,
+    execFn: async (cmd, args) => {
+      if (cmd === hoistedArmExe && args[0] === '--version') {
+        return { ok: true, exitCode: 0, stdout: 'codex-cli 0.172.0\n', stderr: '' };
+      }
+      return { ok: false, exitCode: 1, stdout: '', stderr: '' };
+    }
+  });
+  assert.equal(appDataRes.available, true);
+  assert.equal(appDataRes.path, hoistedArmExe);
+  assert.equal(appDataRes.version, '0.172.0');
+  assert.equal(appDataRes.source, 'codex-cli');
+  assert.equal(appDataRes.fromPath, false);
+
+  // Legacy @openai/codex/vendor/<triple>/bin/codex.exe layout from PATH shim
+  const legacyX64Exe = join(
+    npmPrefix,
+    'node_modules',
+    '@openai',
+    'codex',
+    'vendor',
+    'x86_64-pc-windows-msvc',
+    'bin',
+    'codex.exe'
+  );
+  const legacyRes = await detectCodexBinary({
+    force: true,
+    platform: 'win32',
+    arch: 'x64',
+    home: 'C:\\FakeHome',
+    env: { LOCALAPPDATA: 'C:\\FakeLocal', APPDATA: 'C:\\FakeRoaming', PATH: npmPrefix },
+    existsFn: p => p === legacyX64Exe,
+    execFn: async (cmd, args) => {
+      if (cmd === 'where.exe') {
+        return { ok: true, exitCode: 0, stdout: `${npmPrefix}\\codex.cmd\r\n`, stderr: '' };
+      }
+      if (cmd === legacyX64Exe && args[0] === '--version') {
+        return { ok: true, exitCode: 0, stdout: 'codex-cli 0.160.0\n', stderr: '' };
+      }
+      return { ok: false, exitCode: 1, stdout: '', stderr: '' };
+    }
+  });
+  assert.equal(legacyRes.available, true);
+  assert.equal(legacyRes.path, legacyX64Exe);
+  assert.equal(legacyRes.version, '0.160.0');
+  assert.equal(legacyRes.source, 'codex-cli');
+  assert.equal(legacyRes.fromPath, true);
+});
+
+test('detectCodexBinary and listCodexModels surface an actionable status when Windows Store OpenAI.Codex fails with EACCES/Access is denied', async () => {
+  clearCodexCaches();
+  const msixInstall = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0';
+  const msixExe = join(msixInstall, 'app', 'resources', 'codex.exe');
+
+  // 1. Only Microsoft Store OpenAI.Codex is found and spawn emits EACCES
+  const blockedModels = await listCodexModels({
+    force: true,
+    platform: 'win32',
+    arch: 'x64',
+    home: 'C:\\FakeHome',
+    env: { LOCALAPPDATA: 'C:\\FakeLocal', APPDATA: 'C:\\FakeRoaming', PATH: 'C:\\Windows\\System32' },
+    existsFn: p => p === msixExe || p === join('C:\\FakeHome', '.codex'),
+    spawnFn: cmd => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.killed = false;
+      child.kill = () => { child.killed = true; };
+      queueMicrotask(() => {
+        if (cmd === 'where.exe') {
+          child.exitCode = 1;
+          child.emit('close', 1);
+          return;
+        }
+        if (cmd === 'powershell.exe') {
+          child.stdout.end(`${msixInstall}\r\n`);
+          child.stderr.end();
+          child.exitCode = 0;
+          child.emit('close', 0);
+          return;
+        }
+        if (cmd === msixExe) {
+          const err = new Error(`spawn ${msixExe} EACCES`);
+          err.code = 'EACCES';
+          child.emit('error', err);
+          return;
+        }
+        child.exitCode = 1;
+        child.emit('close', 1);
+      });
+      return child;
+    }
+  });
+  assert.equal(blockedModels.available, false);
+  assert.equal(blockedModels.hasCodexHome, true);
+  assert.equal(blockedModels.statusCode, 'windows-store-access-denied');
+  assert.equal(blockedModels.blockedPath, msixExe);
+  assert.match(blockedModels.statusMessage, /WindowsApps/i);
+  assert.match(blockedModels.statusMessage, /npm install -g @openai\/codex/i);
+
+  // 2. Store OpenAI.Codex fails with "Access is denied" in stderr, but %APPDATA%\npm has working native codex.exe
+  const appDataExe = join(
+    'C:\\FakeRoaming',
+    'npm',
+    'node_modules',
+    '@openai',
+    'codex',
+    'node_modules',
+    '@openai',
+    'codex-win32-x64',
+    'vendor',
+    'x86_64-pc-windows-msvc',
+    'bin',
+    'codex.exe'
+  );
+  const recovered = await detectCodexBinary({
+    force: true,
+    platform: 'win32',
+    arch: 'x64',
+    home: 'C:\\FakeHome',
+    env: { LOCALAPPDATA: 'C:\\FakeLocal', APPDATA: 'C:\\FakeRoaming', PATH: 'C:\\Windows\\System32' },
+    existsFn: p => p === msixExe || p === appDataExe,
+    execFn: async (cmd, args) => {
+      if (cmd === 'where.exe') return { ok: false, exitCode: 1, stdout: '', stderr: '' };
+      if (cmd === 'powershell.exe') return { ok: true, exitCode: 0, stdout: `${msixInstall}\r\n`, stderr: '' };
+      if (cmd === msixExe && args[0] === '--version') {
+        return { ok: false, exitCode: 1, stdout: '', stderr: "Program 'codex.exe' failed to run: Access is denied" };
+      }
+      if (cmd === appDataExe && args[0] === '--version') {
+        return { ok: true, exitCode: 0, stdout: 'codex-cli 0.171.0\n', stderr: '' };
+      }
+      return { ok: false, exitCode: 1, stdout: '', stderr: '' };
+    }
+  });
+  assert.equal(recovered.available, true);
+  assert.equal(recovered.path, appDataExe);
+  assert.equal(recovered.source, 'codex-cli');
+  assert.equal(recovered.statusCode, undefined);
+  assert.equal(recovered.statusMessage, undefined);
+  assert.equal(recovered.blockedPath, undefined);
+});
+
 test('readCodexConfigDefaults reads only top-level model, model_reasoning_effort, and model_context_window before any [section]', () => {
   const sampleToml = [
     '# Codex config',

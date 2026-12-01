@@ -2354,6 +2354,7 @@ test('Inline activity translation translates steps/focus/loading/summaries, pres
 test('Composer Prompt Enhancer mounts next to Send, rewrites in place, restores via Undo, aborts on cancel/edit, and supports Alt+Shift+E', async () => {
   const harness = createHarness({
     betaPromptEnhance: true,
+    betaPromptEnhanceHistory: true,
     betaComposerPredict: false,
     betaThinkingTranslate: false
   }, { useFakeTimers: true });
@@ -2423,6 +2424,7 @@ test('Composer Prompt Enhancer mounts next to Send, rewrites in place, restores 
   assert.ok(pendingEnhance);
   assert.equal(pendingEnhance.params.draft, '帮我修一下登录跳转问题');
   assert.equal(pendingEnhance.params.workspaceUri, 'file:///workspace/demo');
+  assert.equal(pendingEnhance.params.includeHistory, true);
   assert.equal(pendingEnhance.params.turns.length, 1);
   assert.equal(btn.getAttribute('data-phase'), 'loading');
   assert.equal(btn.disabled, false, 'Loading button remains clickable to cancel');
@@ -2581,4 +2583,200 @@ test('Composer Prompt Enhancer stays aligned in the right toolbar when empty com
 
   controller.dispose();
   assert.equal(document.querySelector('[data-testid="agy-composer-enhance-bar"]'), null);
+});
+
+function createEnhancementHarness(t, options = {}) {
+  const harness = createHarness({ betaPromptEnhance: true, ...options }, { useFakeTimers: true });
+  const { h, document, flushMicrotasks } = harness;
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' }, '  Fix login  ');
+  const inputBox = h('div', { 'data-testid': 'agent-input-box' }, editor);
+  const card = h('div', { className: 'surface-composer-card' }, inputBox, h('button', { type: 'button' }, 'Send'));
+  const history = `  ${'A'.repeat(1700)} complete history  `;
+  const userStep = h('div', { 'data-testid': 'user-input-step' }, h('div', { 'data-testid': 'user-message-bubble' }, history));
+  document.body.appendChild(h('div', { 'data-testid': 'conversation-view' }, userStep, card));
+
+  const writes = [];
+  const restores = [];
+  harness.env.adapter = {
+    workspaceUri: () => 'file:///workspace/login',
+    readComposerDraft: el => ({
+      text: el.textContent,
+      snapshot: { text: el.textContent, json: JSON.stringify({ style: el.getAttribute('data-draft-format') }) }
+    }),
+    replaceComposerText: (text, el) => {
+      writes.push({ text, el });
+      el.textContent = text;
+      el.removeAttribute('data-draft-format');
+      return true;
+    },
+    restoreComposerSnapshot: (snapshot, el) => {
+      restores.push({ snapshot, el });
+      el.textContent = snapshot.text;
+      const { style } = JSON.parse(snapshot.json);
+      if (style) el.setAttribute('data-draft-format', style);
+      else el.removeAttribute('data-draft-format');
+      return true;
+    }
+  };
+
+  const pending = [];
+  harness.setRequestHandler((method, params) => {
+    if (method !== 'beta.enhancePrompt') return { ok: true };
+    return new Promise(resolve => pending.push({ params, resolve }));
+  });
+  const controller = harness.api.mountBetaAi(harness.env);
+  t.after(() => controller.dispose());
+  const getButton = () => document.querySelector('[data-testid="agy-composer-enhance-btn"]');
+  const getUndo = () => document.querySelector('[data-testid="agy-composer-enhance-undo"]');
+  const click = el => el.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+  async function start() {
+    const previous = pending.length;
+    click(getButton());
+    await flushMicrotasks();
+    assert.equal(pending.length, previous + 1);
+    return pending.at(-1);
+  }
+  async function finish(req, enhanced = 'Inspect the login redirect.') {
+    req.resolve({ ok: true, enhanced });
+    await flushMicrotasks();
+  }
+  return { ...harness, editor, inputBox, history, writes, restores, controller, getButton, getUndo, click, start, finish };
+}
+
+test('enhancer discards responses to a remounted editor or a different conversation with an identical draft', async t => {
+  const h = createEnhancementHarness(t);
+  const request = await h.start();
+  const replacement = h.h('div', { contenteditable: 'true', role: 'textbox' }, h.editor.textContent);
+  h.inputBox.removeChild(h.editor);
+  h.inputBox.appendChild(replacement);
+  assert.equal(h.editor.isConnected, false);
+  await h.finish(request);
+  assert.equal(replacement.textContent, '  Fix login  ');
+  assert.equal(h.writes.length, 0);
+  assert.equal(h.getUndo().style.display, 'none');
+
+  const otherConversation = await h.start();
+  h.setConvId('new-conversation');
+  await h.finish(otherConversation);
+  assert.equal(replacement.textContent, '  Fix login  ');
+  assert.equal(h.writes.length, 0);
+});
+
+test('enhancer fingerprints whitespace and editor state even when no input event fires', async t => {
+  const h = createEnhancementHarness(t);
+  const whitespace = await h.start();
+  assert.equal(whitespace.params.draft, '  Fix login  ');
+  h.editor.textContent = 'Fix login  ';
+  await h.finish(whitespace);
+  assert.equal(h.writes.length, 0);
+  assert.equal(h.editor.textContent, 'Fix login  ');
+
+  const formatting = await h.start();
+  h.editor.setAttribute('data-draft-format', 'bold');
+  await h.finish(formatting);
+  assert.equal(h.writes.length, 0);
+  assert.equal(h.editor.getAttribute('data-draft-format'), 'bold');
+});
+
+test('a canceled enhancement cannot apply or clear a newer request in the same editor', async t => {
+  const h = createEnhancementHarness(t);
+  const older = await h.start();
+  h.click(h.getButton());
+  const newer = await h.start();
+  assert.ok(Number(newer.params.reqId.split('-').at(-1)) > Number(older.params.reqId.split('-').at(-1)));
+  assert.ok(h.requests.some(r => r.method === 'beta.abortEnhance' && r.params.reqId === older.params.reqId));
+  await h.finish(older, 'Stale response');
+  assert.equal(h.getButton().getAttribute('data-phase'), 'loading');
+  assert.equal(h.writes.length, 0);
+  await h.finish(newer);
+  assert.equal(h.writes.length, 1);
+  assert.equal(h.editor.textContent, 'Inspect the login redirect.');
+});
+
+test('failed adapter replacement creates no Restore entry and cannot fall back to a DOM write', async t => {
+  const h = createEnhancementHarness(t);
+  for (const reportedSuccess of [false, true]) {
+    let attempted = false;
+    h.env.adapter.replaceComposerText = () => { attempted = true; return reportedSuccess; };
+    await h.finish(await h.start());
+    assert.equal(attempted, true);
+    assert.equal(h.editor.textContent, '  Fix login  ');
+    assert.equal(h.getUndo().style.display, 'none');
+    h.click(h.getUndo());
+    assert.equal(h.restores.length, 0);
+  }
+});
+
+test('failed adapter restore can be retried and successful restore preserves the full original snapshot', async t => {
+  const h = createEnhancementHarness(t);
+  h.editor.setAttribute('data-draft-format', 'bold');
+  await h.finish(await h.start());
+  const restore = h.env.adapter.restoreComposerSnapshot;
+  h.env.adapter.restoreComposerSnapshot = () => false;
+  h.click(h.getUndo());
+  assert.equal(h.editor.textContent, 'Inspect the login redirect.');
+  assert.equal(h.getUndo().style.display, '');
+  h.env.adapter.restoreComposerSnapshot = restore;
+  h.click(h.getUndo());
+  assert.equal(h.editor.textContent, '  Fix login  ');
+  assert.equal(h.editor.getAttribute('data-draft-format'), 'bold');
+  assert.equal(h.getUndo().style.display, 'none');
+});
+
+test('Restore cannot overwrite post-enhancement user edits with or without an input event', async t => {
+  const h = createEnhancementHarness(t);
+  for (const emitInput of [true, false]) {
+    await h.finish(await h.start());
+    assert.equal(h.getUndo().style.display, '');
+    h.editor.textContent = 'Inspect the login redirect and check logs.';
+    if (emitInput) {
+      h.document.dispatchEvent({ type: 'input', target: h.editor });
+      assert.equal(h.getUndo().style.display, 'none');
+    }
+    h.click(h.getUndo());
+    assert.equal(h.editor.textContent, 'Inspect the login redirect and check logs.');
+    assert.equal(h.getUndo().style.display, 'none');
+    assert.equal(h.restores.length, 0);
+  }
+});
+
+test('enhancer RPC omits history by default, honors context opt-out, and stays dormant when disabled', async t => {
+  const h = createEnhancementHarness(t, { betaPromptEnhance: false });
+  h.document.dispatchEvent({ type: 'paste', target: h.editor });
+  h.document.dispatchEvent({ type: 'keydown', key: 'E', altKey: true, shiftKey: true, target: h.editor });
+  await h.flushMicrotasks();
+  assert.equal(h.getButton(), null);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.timers.pendingCount(), 0);
+
+  h.setOptions({ betaPromptEnhance: true });
+  h.controller.sync();
+  const defaultHistory = await h.start();
+  assert.equal(defaultHistory.params.includeHistory, false);
+  assert.equal(defaultHistory.params.turns.length, 0);
+  await h.finish(defaultHistory);
+
+  h.setOptions({ betaPromptEnhanceHistory: true, betaPromptEnhanceContext: false });
+  const contextOff = await h.start();
+  assert.equal(contextOff.params.includeHistory, false);
+  assert.equal(contextOff.params.turns.length, 0);
+  assert.equal(contextOff.params.workspaceUri, '');
+  await h.finish(contextOff);
+
+  h.setOptions({ betaPromptEnhanceContext: true });
+  const optedIn = await h.start();
+  assert.equal(optedIn.params.includeHistory, true);
+  assert.equal(optedIn.params.turns[0].user, h.history);
+  h.setOptions({ betaPromptEnhanceHistory: false });
+  h.controller.sync();
+  assert.ok(h.requests.some(r => r.method === 'beta.abortEnhance' && r.params.reqId === optedIn.params.reqId));
+  await h.finish(optedIn, 'Stale history response');
+
+  const beforeDisable = await h.start();
+  h.setOptions({ betaPromptEnhance: false });
+  h.controller.sync();
+  assert.ok(h.requests.some(r => r.method === 'beta.abortEnhance' && r.params.reqId === beforeDisable.params.reqId));
+  await h.finish(beforeDisable, 'Stale response');
+  assert.equal(h.editor.textContent, 'Inspect the login redirect.');
+  assert.equal(h.getButton(), null);
 });

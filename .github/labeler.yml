@@ -1,0 +1,92 @@
+area/ui:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'ui/**'
+          - 'assets/**'
+          - 'lib/native-ui.js'
+          - 'lib/native-panels.js'
+          - 'lib/native-client.js'
+          - 'lib/native-bindings.js'
+          - 'lib/native-fonts.js'
+          - 'lib/native-sidebar-monitor.js'
+          - 'lib/native-sidebar-drop.mjs'
+          - 'lib/native-composer-drop.mjs'
+          - 'lib/native-ssh-paste.mjs'
+          - 'lib/native-auto-allow.mjs'
+          - 'lib/native-beta-ai.js'
+          - 'lib/native-cache.mjs'
+          - 'lib/sidecar-ui.mjs'
+          - 'lib/calendar-vendor.js'
+          - 'lib/dashboard.mjs'
+          - 'scripts/native-preview.mjs'
+          - 'scripts/build-calendar.mjs'
+
+area/subagents:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'lib/subagents.mjs'
+          - 'lib/external-agent.mjs'
+          - 'lib/external-compaction.mjs'
+          - 'lib/codex-bridge.mjs'
+          - 'lib/ai-provider.mjs'
+          - 'lib/ai-providers-store.mjs'
+          - 'lib/model-context.mjs'
+          - 'scripts/external-agent-mcp.mjs'
+          - 'skills/external-subagent/**'
+          - 'mcp_config.json'
+
+area/updates:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'lib/updates.mjs'
+          - 'lib/update-manager.mjs'
+          - 'lib/lifecycle.mjs'
+          - 'lib/package.mjs'
+          - 'lib/relaunch-worker.mjs'
+          - 'scripts/install.mjs'
+          - 'scripts/uninstall.mjs'
+          - 'scripts/update-worker.mjs'
+          - 'scripts/relaunch-worker.mjs'
+          - 'scripts/relaunch-antigravity.cmd'
+          - 'scripts/build-release.mjs'
+          - 'install.ps1'
+          - 'install.sh'
+          - 'uninstall.ps1'
+          - 'uninstall.sh'
+
+area/accounts:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'lib/accounts.mjs'
+          - 'lib/account-helpers.mjs'
+          - 'lib/credential-vault.mjs'
+          - 'lib/ssh-account.mjs'
+          - 'lib/ssh-accounts-store.mjs'
+          - 'lib/ssh-remote.mjs'
+          - 'lib/launcher.mjs'
+          - 'scripts/launch-macos.mjs'
+          - 'scripts/launch-windows.mjs'
+
+area/proxy-sync:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'lib/proxy.mjs'
+          - 'lib/proxy-detect.mjs'
+          - 'lib/usage-sync.mjs'
+          - 'scripts/sync.mjs'
+
+area/i18n:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'lib/native-i18n.js'
+          - 'lib/locales/**'
+          - 'lib/translator.mjs'
+          - 'lib/conversation-title-translator.mjs'
+          - 'lib/zh-tw.mjs'
+
+area/docs:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'README.md'
+          - 'README_EN.md'
+          - 'docs/**'

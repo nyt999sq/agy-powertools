@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createQuotaTracker } from '../lib/quota.mjs';
@@ -19,6 +19,144 @@ function mkReq(id, ts, inputTokens = 1_000_000) {
     outputTokens: 50_000
   };
 }
+
+function mkUnpricedReq(id, ts, inputTokens) {
+  return { ...mkReq(id, ts, inputTokens), model: 'Gemini 4 Xenon', cacheReadTokens: 200_000 };
+}
+
+function quotaFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-quota-unpriced-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const base = 1_796_300_000_000;
+  const resetTimeMs = base + 6 * 86400_000;
+  const path = join(dir, 'quota-samples.json');
+  const observe = (fraction, requests, now = base, rates = RATES) => createQuotaTracker(dir).observe(
+    [{ buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: fraction, resetTimeMs }] }],
+    requests,
+    rates,
+    now
+  ).estimates[0];
+  const sample = () => JSON.parse(readFileSync(path, 'utf8'))[0];
+  return { base, resetTimeMs, path, observe, sample };
+}
+
+test('mixed quota usage counts all requests and tokens and resumes dollar estimates after pricing refresh', t => {
+  const { base, observe, sample } = quotaFixture(t);
+  const requests = [
+    mkReq('priced-1', base - 12_000),
+    mkUnpricedReq('unpriced', base - 10_000, 2_000_000),
+    mkReq('priced-2', base - 8_000)
+  ];
+  const estimate = observe(0.96875, requests);
+  assert.equal(estimate.observedRequests, 3);
+  assert.equal(estimate.observedCostUsd, 5.2);
+  assert.equal(estimate.estimateTokens, 4_350_000 * 32);
+  assert.equal(estimate.remainingTokens, 4_350_000 * 31);
+  assert.equal(estimate.estimateUsd, null);
+  assert.equal(estimate.remainingUsd, null);
+  assert.equal(estimate.confidence, 'unknown');
+  assert.equal(sample().hasRemoteGap, undefined);
+  assert.equal(sample().checkpoints[0].observedTokens, 4_350_000);
+  assert.equal(sample().checkpoints[0].unpricedRequests, 1);
+
+  const recovered = observe(0.9375, requests.slice(0, 2), base + 500);
+  assert.equal(recovered.observedRequests, 3);
+  assert.equal(recovered.estimateTokens, estimate.estimateTokens);
+  assert.equal(recovered.estimateUsd, null);
+
+  const rates = [...RATES, { model: 'gemini-4-xenon', input: 3, output: 12, cache: 0.4 }];
+  const repriced = observe(0.96875, requests, base + 1_000, rates);
+  assert.ok(Math.abs(repriced.observedCostUsd - 11.88) < 1e-9);
+  assert.ok(Math.abs(repriced.estimateUsd - 11.88 * 32) < 1e-9);
+  assert.ok(Math.abs(repriced.remainingUsd - 11.88 * 31) < 1e-9);
+  assert.equal(repriced.estimateTokens, estimate.estimateTokens);
+  assert.equal(sample().checkpoints[0].unpricedRequests, 0);
+});
+
+test('all-unpriced local usage calibrates on both whole-cycle and incremental samples without a remote gap', t => {
+  const { base, observe, sample } = quotaFixture(t);
+  const initial = [1, 2, 3].map(i => mkUnpricedReq(`first-${i}`, base - i * 2_000));
+  const first = observe(0.96875, initial);
+  assert.equal(first.observedRequests, 3);
+  assert.equal(first.estimateTokens, 3 * 1_250_000 * 32);
+  assert.equal(first.estimateUsd, null);
+  assert.equal(sample().hasRemoteGap, undefined);
+
+  const added = [1, 2, 3, 4].map(i => mkUnpricedReq(`added-${i}`, base + i * 10_000, 2_000_000));
+  const second = observe(0.9375, [...initial, ...added], base + 90_000);
+  assert.equal(second.observedRequests, 4);
+  assert.equal(second.observedCostUsd, 0);
+  assert.equal(second.estimateTokens, 4 * 2_250_000 * 32);
+  assert.equal(second.remainingTokens, 4 * 2_250_000 * 30);
+  assert.equal(second.estimateUsd, null);
+  assert.equal(second.remainingUsd, null);
+  const record = sample();
+  assert.equal(record.hasRemoteGap, undefined);
+  assert.equal(record.remoteGapLocked, undefined);
+  assert.deepEqual(record.checkpoints.map(cp => cp.observedRequests), [3, 7]);
+  assert.deepEqual(record.checkpoints.map(cp => cp.unpricedRequests), [3, 7]);
+});
+
+test('mixed incremental quota samples count unpriced activity after a real remote gap', t => {
+  const { base, observe, sample } = quotaFixture(t);
+  observe(0.75, []);
+  const requests = [
+    mkReq('priced-1', base + 10_000),
+    mkUnpricedReq('unpriced', base + 20_000),
+    mkReq('priced-2', base + 30_000),
+    mkReq('priced-3', base + 40_000)
+  ];
+  const estimate = observe(0.71875, requests, base + 90_000);
+  assert.equal(sample().hasRemoteGap, true);
+  assert.equal(estimate.observedRequests, 4);
+  assert.ok(Math.abs(estimate.observedCostUsd - 7.8) < 1e-9);
+  assert.equal(estimate.estimateTokens, 4_400_000 * 32);
+  assert.equal(estimate.estimateUsd, null);
+  assert.equal(estimate.remainingUsd, null);
+});
+
+test('legacy quota checkpoints recover a falsely empty anchor when unpriced requests are available', t => {
+  const { base, resetTimeMs, path, observe, sample } = quotaFixture(t);
+  writeFileSync(path, JSON.stringify([{
+    id: 'gemini-weekly',
+    resetTimeMs,
+    active: true,
+    lastAt: base,
+    hasRemoteGap: true,
+    checkpoints: [{ atMs: base, fraction: 0.984375, observedCost: 0, observedTokens: 0, observedRequests: 0 }]
+  }]));
+  const estimate = observe(0.96875, [
+    mkUnpricedReq('before-first-checkpoint', base - 10_000),
+    mkReq('priced-1', base + 10_000),
+    mkReq('priced-2', base + 20_000)
+  ], base + 30_000);
+  assert.equal(estimate.observedRequests, 3);
+  assert.equal(estimate.estimateTokens, 3_350_000 * 32);
+  assert.equal(estimate.estimateUsd, null);
+  const record = sample();
+  assert.equal(record.hasRemoteGap, undefined);
+  assert.equal(record.checkpoints[0].observedRequests, 1);
+  assert.equal(record.checkpoints[0].unpricedRequests, 1);
+});
+
+test('fully priced segments after an unpriced prefix use the measured segment for confidence', t => {
+  const { base, observe, sample } = quotaFixture(t);
+  const prefix = mkUnpricedReq('prefix', base - 10_000);
+  observe(0.5, [prefix]);
+  const priced = Array.from({ length: 8 }, (_, i) => mkReq(`priced-${i}`, base + i * 2_000 + 2_000));
+  const low = observe(0.484375, [prefix, ...priced], base + 30_000);
+  assert.equal(low.observedRequests, 8);
+  assert.ok(Math.abs(low.estimateUsd - 8 * 2.6 * 64) < 1e-9);
+  assert.equal(low.estimateTokens, 8 * 1_050_000 * 64);
+  assert.equal(low.confidence, 'low');
+  assert.equal(sample().hasRemoteGap, undefined);
+
+  priced.push(mkReq('priced-8', base + 40_000));
+  const medium = observe(0.4375, [prefix, ...priced], base + 50_000);
+  assert.equal(medium.observedRequests, 9);
+  assert.ok(Math.abs(medium.estimateUsd - 9 * 2.6 * 16) < 1e-9);
+  assert.equal(medium.confidence, 'medium');
+});
 
 test('quota tracker prefers incremental calibration when requests occur before the first quota sample on an already-spent account', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-quota-presample-'));

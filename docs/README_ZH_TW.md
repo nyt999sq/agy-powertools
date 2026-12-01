@@ -224,6 +224,70 @@ sh ./install.sh
 
 ## 更新日誌
 
+### v2.20.0-beta.3
+
+**新功能（Beta 預發行）**
+- `composer` 從系統檔案管理員貼上超過 20 MB 的本機檔案時同樣自動插入原生檔案引用，支援大小檔案混合貼上並在附件上傳期間切換會話時保留原草稿歸屬，同時排除差異評論框並補齊斷線報錯提示（參考 PR #211 並做邊界強化，感謝 @MayIHaveK）
+- `chat` 對話增強新增兩個預設關閉開關：「主對話思考塊預設展開」（產生中與完成後保持展開，尊重手動摺疊）與「MCP 工具卡片完成後自動收起」（涵蓋全部原生 MCP 工具卡片，不摺疊執行中、等待審批、出錯或手動展開的卡片，#218，感謝 @soaringmz）
+- `sidebar` 側邊欄與布局新增預設關閉的「側邊欄標題顯示建立日期」開關，在側邊欄標題前以同字號淺灰等寬數字顯示 `MM-DD` 建立日期，在專案分組與已有原生副標題的列中自動隱去重複專案名稱，僅對無分組無副標題的孤立列附帶專案名稱且不修改原始標題（基於 PR #216 調整視覺與去重邏輯，感謝 @xiaojinlucky）
+
+**問題修正**
+- 包含 `v2.19.4` 全部穩定修正（Windows 熱更新 `/health` 逾時即時渲染器複核與 PID 後置複核 PR #213、PowerShell `ConstrainedLanguage` 安裝與憑證診斷 #210、3D 狀態球在作業系統關閉動畫時繼續播放 #215）
+
+### v2.20.0-beta.2
+
+**新功能（Beta 預發行）**
+- `analytics` 為本機、快取、SSH 與多裝置同步的請求事件補充 `App` / `CLI` 來源標記；偵測到 CLI 記錄時於概覽與請求/錯誤清單顯示來源篩選與行內徽章，並於「統計與進度」新增「合併統計 Antigravity CLI 用量」開關（預設開啟，切換後自動重算額度檢查點，#208，感謝 @zxc1518343069）
+- `accounts` 多帳號「新增帳號」等待登入介面新增手動輸入授權碼備援入口，複用原生 `authService` 切換至授權碼模式並支援貼上回呼連結自動擷取授權碼，取消登入時自動恢復目前帳號狀態（#195，感謝 @xinjiajuan）
+- `beta-ai` 進階功能新增預設關閉的「輸入框提示詞增強」（`Alt+Shift+E`），複用現有四協定自訂供應商原位改寫草稿並支援一鍵還原原文；包含全欄位截斷前脫敏、獨立預設關閉的最近對話開關、不分大小寫的 `.env*` 與符號連結讀取邊界及 fail-closed SSH 處理（參考 PR #196 並做安全強化，感謝 @nyt999sq）
+- `office-preview` 對話增強新增預設關閉的「Office 文檔預覽 (Beta)」，支援於原生右側檔案分頁與 Sidecar 面板離線預覽 `.xlsx`、`.csv`、`.tsv` 與 `.docx`（表內搜尋、分頁、工作表切換、目錄大綱、縮放與摘錄引用）；採用離屏先白名單淨化再掛載、ZIP 雙向標頭與實際解壓位元組限額及宿主工作區白名單校驗（參考 PR #164 並做安全強化，感謝 @we1jia）
+
+**問題修正**
+- 包含 `v2.19.3` 全部穩定修正（`sync --disable` 與快照循序寫入保護 #180、未定價模型額度統計 #182、子智能體 `waitMs: 0`/`async: true` 與省略 `cwd` 保護 #183）
+
+### v2.19.4
+
+**問題修正**
+- `updates` 修正 Windows 應用內熱更新在候選 Sidecar `/health` 逾時時誤判回退的問題：逾時後透過本機除錯連接埠複核即時渲染器版本、指令碼指紋與就緒狀態，並在探測前後複核同一候選 Sidecar PID 與身分仍存活（參考 PR #213 並補充 PID 後置複核，感謝 @xiaojinlucky）
+- `windows` 修正 PowerShell `ConstrainedLanguage` 受限模式下 `install.ps1` / `uninstall.ps1` 呼叫 `[Environment]::GetFolderPath` 發生錯誤的問題（改用 `$env:APPDATA` 與 `node --version`），並在 `credential-vault` 偵測到 `Add-Type` 遭受限模式原則封鎖時輸出遮罩後的診斷日誌與可操作的介面提示（#210，感謝 @Ceasers）
+- `progress` 3D 任務進度狀態球在使用者開啟該選項後，不再因作業系統關閉動畫（`prefers-reduced-motion`）而停止動畫（比照 #174），同時保留視窗失焦或隱藏時的自動暫停（#215，感謝 @Myoontyee）
+
+### v2.19.3
+
+**問題修正**
+- `sync` 修正 `scripts/sync.mjs` 傳入 `set-dir --disable` 或 `add-ssh --disable` 時仍執行立即同步的問題；同步協調器現將本機快照匯出排入佇列循序處理，並於發布前重新確認啟用狀態與設定版本（#180，感謝 @csszyft）
+- `quota` 修正未收錄定價的新模型請求遭略過導致 Token 數、請求數與檢查點漏計及誤判遠端消耗缺口的問題；週期內含未定價請求時仍維持 Token 估算並暫停美元推算，待定價補齊後自動恢復（#182，感謝 @csszyft）
+- `subagent` `external_worker_run` 支援 `waitMs: 0` 與 `async: true` 以在序列式 MCP 派發下立即非阻塞啟動並查詢狀態，且省略 `cwd` 時不再回退至外掛安裝目錄（#183，感謝 @GavinYeow123）
+
+### v2.19.2
+
+**新功能**
+- `updates` 於 **設定 -> 關於** 新增「穩定版 (Stable)」與「測試版 (Beta)」雙更新管道，支援 SemVer 2.0 預發行版本比較、依管道隔離快取、切回穩定版不強制降級，以及精簡的 Beta 徽章
+- `progress` 於「任務進度」下方新增「顯示 3D 狀態球」（`progressOrb`）子開關，關閉後可停用 3D 狀態球畫布並妥善停止動畫迴圈，同時不造成版面位移（#205，感謝 @lkw0831）
+
+**問題修正**
+- `updates` 當 Powertools 免 TUN 代理與環境變數代理皆未設定時，自動回退至作業系統代理（Windows/macOS/Linux），並於系統代理無法連線時自動回退為直連（#203，感謝 @notsoabstract）
+- `sidebar` 修正側邊欄懸停回覆預覽卡片於 150ms 內移出或游標移往非列目標時卡住未關閉的問題，新增指標移動邊界防護與孤立卡片清理機制（#207，感謝 @Hibioru421）
+- `sidebar` 修正「隱藏原生四圓點旋轉動畫」未能隱藏監控分組旋轉圖示與進行中子任務/子智能體列旋轉圖示的問題（#202，感謝 @foreverchen9）
+- `host` 為即時注入加入 `bundleHash` 內容指紋，使同版本覆寫安裝無須重啟即可立即熱重載介面
+
+### v2.19.1
+
+**新功能**
+- `custom-css` 新增預設關閉、可持久化並支援熱重載的自訂 CSS 編輯器（`custom.css`）與 AI 提示詞助手（#184 / PR #187，感謝 `@csszyft`）
+- `subagent` 新增選取文字浮動「引用」按鈕與追問輸入框引用標籤、原生折疊工具分組、24 項 LRU 詳情快取，以及「清除已完成」按鈕（PR #185，感謝 `@csszyft`）
+- `subagent` 新增直連 API 四協定 SSE 串流輸出（含心跳逾時與自動重試），以及搭配模型上下文視窗目錄的自動上下文壓縮（PR #185，感謝 `@csszyft`）
+- `turn-meta` 於使用者氣泡下方右對齊顯示獨立手動 `/compact` 輪次費用，並過濾空白、失敗與 429 生成記錄以免拉偏壓縮估算（PR #190，感謝 `@csszyft`）
+- `updates` 於 **設定 -> 關於** 依 `docs/README_<LANG>.md` 完整在地化全部 12 種語言的更新日誌，支援雙語回退與非阻塞延遲載入（PR #198，感謝 `@nhattuan612`）
+
+**問題修正**
+- `update` 解耦跨版本更新套件校驗（`crossVersion`），發生錯誤時直接呈現錯誤詳情而非停在「正在下載...」，新增 `update-worker.log` 與 Worker 異常終止快速失敗機制，並為下載中更新橫幅新增關閉按鈕（#177、#193、#197 / PR #191，感謝 `@jakero`）
+- `subagent` 將右側 Powertools 子智能體概覽與停靠側欄嚴格限定於目前活動會話（切換至空會話時自動隱藏，並支援依會話恢復與內嵌「目前 / 全部」切換），強化併發父會話歸屬判定，修正使用者氣泡圓角裁切與 Flex 橫向溢位，並將「引用」與「網路搜尋」改用內嵌 SVG 圖示
+- `subagent` 修正 Windows npm 全域 `codex.exe` 墊片偵測並補上 Store MSIX ACL 權限提示（#176 / PR #186，感謝 `@GavinYeow123`）；移除硬編碼 `maxTokens` 上限並加入空思考保護（PR #178，感謝 `@csszyft`）；保留 Gemini `thoughtSignature` 與原生 `functionCall.id` 並顯式標記 `syntheticId`（#181 / PR #194，感謝 `@BigApple12138`）；允許直連 `http://` 自訂 AI 供應商端點（#201）
+- `ssh` & `translate` 還原 `lib/native-client.js` 中遺失的 `reconnectSshWindow` 匯出（#170 / PR #171，感謝 `@qimengdunjia`）、`lib/translator.mjs` 中的 `useCache`/`kind: 'title'` 支援，以及 Sidecar 設定同步（PR #175，感謝 `@everlst`）
+- `accounts` 強化 Windows 重啟安全性（Junction/重解析點檢查、回執驗證、`runSwitchExclusive` 互斥鎖與 Win32 `1168` 錯誤區分），並在無須 VBScript 的情況下跨帳號切換重啟保留未傳送的輸入框草稿（#188 / PR #189，感謝 `@csszyft`）
+- `ui` & `i18n` 去除 Beta 設定重複區段標題（「翻譯」/「輔助與代理」），修正 QuickPopover 設定項因 flex-shrink 遭裁切、修正各語言下「請求」表格時間戳與模型欄重疊問題（PR #199，感謝 `@jakero`），並補齊全部 12 種語言遺失的原生介面翻譯（PR #192，感謝 `@Assistest`）
+
 ### v2.19.0
 
 **新功能**

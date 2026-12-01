@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   appendAutoAllowLog,
+  nativeBundleHash,
   nativeSource,
   readAutoAllowLog,
   sanitizeAutoAllowLogEntry,
@@ -680,6 +681,145 @@ test('PR #171 native host isolates SSH accounts & quota samples, routes all acco
     const providersList = await localMock.rpc(18, { method: 'beta.providersList' });
     assert.equal(providersList.ok, true);
     assert.deepEqual(providersList.providers, []);
+  } finally {
+    await stop?.();
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('nativeSource and startNativeIntegration fingerprint bundles with bundleHash so same-version hot-installs reload live UI and health rejects stale hashes', async () => {
+  const pkgVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  const expectedHash = nativeBundleHash();
+  assert.match(expectedHash, /^[a-f0-9]{16}$/);
+
+  const origin = 'https://127.0.0.1:5055';
+  const source = nativeSource(origin, ['sampleNativeName']);
+  assert.ok(source.includes(`globalThis.__agyBundleHash=${JSON.stringify(expectedHash)};`));
+
+  // 1. Same version + SAME bundleHash + healthy -> outer guard stays idempotent (no dispose/boot)
+  let sameDisposed = false;
+  const sameCtx = vm.createContext({
+    location: { origin },
+    window: null,
+    top: null,
+    document: {},
+    setTimeout: () => 0,
+    console,
+    __agyPowertools: { version: pkgVersion, bundleHash: expectedHash, status: { healthy: true }, dispose() { sameDisposed = true; } }
+  });
+  sameCtx.window = sameCtx; sameCtx.top = sameCtx; sameCtx.globalThis = sameCtx;
+  vm.runInContext(source, sameCtx);
+  assert.equal(sameDisposed, false);
+  assert.equal(sameCtx.__agyBundleHash, undefined);
+
+  // 2. Same version + STALE/MISSING bundleHash -> outer guard enters boot, sets __agyBundleHash, and disposes old instance
+  let staleDisposed = false;
+  const staleCtx = vm.createContext({
+    location: { origin },
+    window: null,
+    top: null,
+    document: { head: {}, body: {} },
+    ReactDOM: { createRoot() {} },
+    createFileRoute() {},
+    setTimeout: () => 0,
+    console: { ...console, error() {} },
+    __agyPowertools: { version: pkgVersion, bundleHash: '0000000000000000', status: { healthy: true }, dispose() { staleDisposed = true; } }
+  });
+  staleCtx.window = staleCtx; staleCtx.top = staleCtx; staleCtx.globalThis = staleCtx;
+  vm.runInContext(source, staleCtx);
+  assert.equal(staleCtx.__agyBundleHash, expectedHash);
+  assert.equal(staleDisposed, true);
+
+  // 3. startNativeIntegration health() rejects stale same-version bundleHash and poll() restores when bundleHash mismatches
+  const dir = mkdtempSync(join(tmpdir(), 'agy-bundle-hash-host-'));
+  const portFile = join(dir, 'DevToolsActivePort');
+  writeFileSync(portFile, '12455\n/devtools/browser/test\n');
+  const originalFetch = globalThis.fetch;
+  let reportedHash = '0000000000000000';
+  let restoreEvals = 0;
+  let stop;
+  try {
+    globalThis.fetch = async url => {
+      if (String(url).includes('/json/list')) {
+        return {
+          ok: true,
+          async json() {
+            return [{
+              id: 'win-hash',
+              type: 'page',
+              title: 'Antigravity',
+              url: `${origin}/workspace`,
+              webSocketDebuggerUrl: 'ws://127.0.0.1:12455/devtools/page/win-hash'
+            }];
+          }
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    stop = startNativeIntegration({
+      parseSessionData: () => ({}),
+      portFile,
+      dataDir: dir,
+      onStatus() {},
+      discover: async () => ['sampleNativeName'],
+      connect: async () => ({
+        socket: { addEventListener() {}, close() {} },
+        onEvent() {},
+        async send(method, params = {}) {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame-1' } } };
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script-1' };
+          if (method === 'Runtime.evaluate') {
+            const expr = String(params.expression || '');
+            if (expr.includes(`globalThis.__agyBundleHash=${JSON.stringify(expectedHash)};`)) {
+              restoreEvals += 1;
+              if (restoreEvals >= 2) reportedHash = expectedHash;
+              return { result: { value: true } };
+            }
+            if (expr.includes('navigator.userAgent') && expr.includes('isHub')) {
+              return { result: { value: { ua: 'Mozilla/5.0 Antigravity/2.34.0', isHub: true, sshKind: '', sshHost: '', title: 'Antigravity' } } };
+            }
+            if (expr.includes('compatibilityError')) {
+              return {
+                result: {
+                  value: {
+                    version: pkgVersion,
+                    bundleHash: reportedHash,
+                    healthy: true,
+                    mounted: 1,
+                    conversationId: 'c-1',
+                    compatibilityError: '',
+                    clientVersion: '2.34.0'
+                  }
+                }
+              };
+            }
+            if (expr.includes('__agyPowertoolsPending')) {
+              assert.ok(expr.includes(JSON.stringify(expectedHash)), 'poll restore check must compare against expectedBundleHash');
+              return { result: { value: { restore: reportedHash !== expectedHash, cssReady: true, cssRev: 0, cssActive: false } } };
+            }
+          }
+          return {};
+        }
+      })
+    });
+    await stop.ready;
+    assert.equal(restoreEvals, 1, 'initial attach injects nativeSource once');
+
+    const staleHealth = await stop.health();
+    assert.equal(staleHealth.bundleHash, expectedHash);
+    assert.equal(staleHealth.healthy, false, 'stale same-version bundleHash must not report healthy');
+    assert.equal(staleHealth.windows[0].healthy, false);
+    assert.equal(staleHealth.windows[0].bundleHash, '0000000000000000');
+
+    await stop.check();
+    assert.equal(restoreEvals, 2, 'poll check must re-inject nativeSource when bundleHash mismatches');
+
+    const freshHealth = await stop.health();
+    assert.equal(freshHealth.healthy, true);
+    assert.equal(freshHealth.bundleHash, expectedHash);
+    assert.equal(freshHealth.windows[0].healthy, true);
+    assert.equal(freshHealth.windows[0].bundleHash, expectedHash);
   } finally {
     await stop?.();
     globalThis.fetch = originalFetch;

@@ -23,7 +23,8 @@ import {
   THINKING_DISPLAY_MODES,
   THINKING_TRANSLATE_ENGINES,
   THINKING_TRIGGER_MODES,
-  TOKEN_UNITS
+  TOKEN_UNITS,
+  UPDATE_CHANNELS
 } from '../lib/settings.mjs';
 import { startNativeIntegration } from '../lib/native-host.mjs';
 
@@ -32,6 +33,8 @@ test('settings persist, merge safely, and reject unknown options without changin
   try {
     const store = createSettingsStore(directory);
     assert.deepEqual(store.get(), DEFAULT_SETTINGS);
+    assert.equal(DEFAULT_SETTINGS.customCssEnabled, false);
+    assert.equal(store.get().customCssEnabled, false);
     store.set({ customFont: '  Maple Mono NF CN  ' });
     assert.equal(createSettingsStore(directory).get().customFont, 'Maple Mono NF CN');
     for (const weight of [300,400,500,600,700,0]) {
@@ -1089,82 +1092,6 @@ test('External subagent settings default safely, validate externalCodexEffort, s
   }
 });
 
-test('Composer prompt enhancement settings default safely, validate strictly, and enforce portability boundaries', () => {
-  assert.equal(DEFAULT_SETTINGS.betaPromptEnhance, false);
-  assert.equal(DEFAULT_SETTINGS.betaPromptEnhanceContext, true);
-  assert.equal(DEFAULT_SETTINGS.betaPromptEnhanceGlobalRules, false);
-  assert.equal(DEFAULT_SETTINGS.betaPromptEnhanceInstructions, '');
-  assert.equal(DEFAULT_SETTINGS.betaAiEnhanceModel, '');
-
-  for (const key of ['betaPromptEnhance', 'betaPromptEnhanceGlobalRules', 'betaAiEnhanceModel']) {
-    assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), true, `${key} must be non-portable`);
-  }
-  assert.equal(NON_PORTABLE_SETTING_KEYS.has('betaPromptEnhanceContext'), false);
-  assert.equal(NON_PORTABLE_SETTING_KEYS.has('betaPromptEnhanceInstructions'), false);
-
-  const dir = mkdtempSync(join(tmpdir(), 'agy-enhance-settings-'));
-  try {
-    const store = createSettingsStore(dir);
-    store.set({
-      betaPromptEnhance: true,
-      betaPromptEnhanceContext: false,
-      betaPromptEnhanceGlobalRules: true,
-      betaPromptEnhanceInstructions: '  Keep technical terms in English.\nUse bullets for multi-step tasks.  ',
-      betaAiEnhanceModel: '  prov_0123456789ab::gpt-4.1-mini  '
-    });
-    const saved = createSettingsStore(dir).get();
-    assert.equal(saved.betaPromptEnhance, true);
-    assert.equal(saved.betaPromptEnhanceContext, false);
-    assert.equal(saved.betaPromptEnhanceGlobalRules, true);
-    assert.equal(saved.betaPromptEnhanceInstructions, 'Keep technical terms in English.\nUse bullets for multi-step tasks.');
-    assert.equal(saved.betaAiEnhanceModel, 'prov_0123456789ab::gpt-4.1-mini');
-
-    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
-    for (const bad of [
-      { betaPromptEnhance: 'yes' },
-      { betaPromptEnhanceContext: 1 },
-      { betaPromptEnhanceGlobalRules: 'true' },
-      { betaPromptEnhanceInstructions: 'a'.repeat(1001) },
-      { betaPromptEnhanceInstructions: 'bad\u0000text' },
-      { betaPromptEnhanceInstructions: 123 },
-      { betaAiEnhanceModel: 'prov_1::bad\nmodel' },
-      { betaAiEnhanceModel: 'x'.repeat(241) }
-    ]) {
-      assert.throws(() => store.set(bad), /设置/, `expected rejection for ${JSON.stringify(bad)}`);
-    }
-    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
-
-    const exported = exportSettingsPayload(saved);
-    for (const key of ['betaPromptEnhance', 'betaPromptEnhanceGlobalRules', 'betaAiEnhanceModel']) {
-      assert.equal(Object.hasOwn(exported.settings, key), false, `exported settings must exclude ${key}`);
-    }
-    assert.equal(exported.settings.betaPromptEnhanceContext, false);
-    assert.equal(exported.settings.betaPromptEnhanceInstructions, 'Keep technical terms in English.\nUse bullets for multi-step tasks.');
-
-    const imported = sanitizeImportedSettings({
-      format: SETTINGS_EXPORT_FORMAT,
-      schemaVersion: 1,
-      settings: {
-        betaPromptEnhance: true,
-        betaPromptEnhanceContext: false,
-        betaPromptEnhanceGlobalRules: true,
-        betaPromptEnhanceInstructions: 'Be concise.',
-        betaAiEnhanceModel: 'prov_123::gpt-4o-mini'
-      }
-    });
-    assert.deepEqual(imported.patch, {
-      betaPromptEnhanceContext: false,
-      betaPromptEnhanceInstructions: 'Be concise.'
-    });
-    assert.deepEqual(
-      imported.skippedKeys.sort(),
-      ['betaAiEnhanceModel', 'betaPromptEnhance', 'betaPromptEnhanceGlobalRules']
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test('sidebarRunningGroupKeepUnread defaults off, validates booleans, and stays portable across export/import', () => {
   assert.equal(DEFAULT_SETTINGS.sidebarRunningGroupKeepUnread, false);
   assert.equal(NON_PORTABLE_SETTING_KEYS.has('sidebarRunningGroupKeepUnread'), false);
@@ -1340,6 +1267,395 @@ test('autoAllow settings validate cleanly and keep autoAllow strictly non-portab
       }),
       err => err instanceof Error && err.code === 'no-applicable-settings'
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('includeCliUsage defaults on, persists false, and round-trips through portable settings', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'agy-settings-cli-usage-'));
+  try {
+    const store = createSettingsStore(directory);
+    assert.equal(DEFAULT_SETTINGS.includeCliUsage, true);
+    writeFileSync(join(directory, 'settings.json'), JSON.stringify({ includeCliUsage: 'false' }));
+    assert.equal(store.get().includeCliUsage, true);
+    assert.equal(store.set({ includeCliUsage: false }).includeCliUsage, false);
+    assert.throws(() => store.set({ includeCliUsage: 'false' }), /设置/);
+    assert.equal(createSettingsStore(directory).get().includeCliUsage, false);
+
+    const exported = exportSettingsPayload(store.get());
+    assert.equal(exported.settings.includeCliUsage, false);
+    const imported = sanitizeImportedSettings(JSON.stringify(exported));
+    assert.equal(imported.patch.includeCliUsage, false);
+    assert.equal(store.reset().includeCliUsage, true);
+    assert.equal(store.set(imported.patch).includeCliUsage, false);
+    const invalid = sanitizeImportedSettings({ ...exported, settings: { compact: true, includeCliUsage: 0 } });
+    assert.deepEqual(invalid.patch, { compact: true });
+    assert.deepEqual(invalid.skippedKeys, ['includeCliUsage']);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Issue #205: progressOrb defaults to true, validates boolean, and round-trips through export/import', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-progress-orb-'));
+  try {
+    const store = createSettingsStore(dir);
+    assert.equal(DEFAULT_SETTINGS.progressOrb, true);
+    assert.equal(store.get().progressOrb, true);
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has('progressOrb'), false);
+
+    store.set({ progressOrb: false });
+    assert.equal(createSettingsStore(dir).get().progressOrb, false);
+
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [{ progressOrb: 'false' }, { progressOrb: 0 }, { progressOrb: null }]) {
+      assert.throws(() => store.set(bad), /设置/);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    const exported = exportSettingsPayload({ ...store.get(), progressOrb: false }, { pluginVersion: '2.19.2' });
+    assert.equal(exported.settings.progressOrb, false);
+
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { progressOrb: false }
+    });
+    assert.deepEqual(imported.patch, { progressOrb: false });
+    assert.deepEqual(imported.skippedKeys, []);
+
+    store.set({ progressOrb: true });
+    assert.equal(store.get().progressOrb, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('updateChannel defaults to stable, validates stable|beta, and round-trips as a portable setting', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-update-channel-'));
+  try {
+    assert.deepEqual([...UPDATE_CHANNELS], ['stable', 'beta']);
+    const store = createSettingsStore(dir);
+    assert.equal(DEFAULT_SETTINGS.updateChannel, 'stable');
+    assert.equal(store.get().updateChannel, 'stable');
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has('updateChannel'), false);
+
+    store.set({ updateChannel: 'beta' });
+    assert.equal(createSettingsStore(dir).get().updateChannel, 'beta');
+
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { updateChannel: 'canary' },
+      { updateChannel: 'nightly' },
+      { updateChannel: 'Stable' },
+      { updateChannel: '' },
+      { updateChannel: true },
+      { updateChannel: null },
+      { updateChannel: 1 }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.19.1' });
+    assert.equal(exported.settings.updateChannel, 'beta');
+
+    const importedBeta = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { updateChannel: 'beta' }
+    });
+    assert.deepEqual(importedBeta.patch, { updateChannel: 'beta' });
+    assert.deepEqual(importedBeta.skippedKeys, []);
+
+    const importedBad = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { updateChannel: 'canary', compact: false }
+    });
+    assert.deepEqual(importedBad.patch, { compact: false });
+    assert.deepEqual(importedBad.skippedKeys, ['updateChannel']);
+
+    assert.equal(store.reset().updateChannel, 'stable');
+    assert.equal(store.get().updateChannel, 'stable');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('customCssTheme defaults to default, validates safe theme IDs, migrates legacy customCssPreset, and round-trips as a portable setting', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-custom-css-theme-'));
+  try {
+    assert.equal(DEFAULT_SETTINGS.customCssTheme, 'default');
+    assert.equal(Object.hasOwn(DEFAULT_SETTINGS, 'customCssPreset'), false);
+    const store = createSettingsStore(dir);
+    assert.equal(store.get().customCssTheme, 'default');
+
+    for (const themeId of ['warm-paper', 'morandi', 'default', 'ocean-dark', 'theme_01', 'a'.repeat(48)]) {
+      assert.equal(store.set({ customCssTheme: themeId }).customCssTheme, themeId);
+      assert.equal(createSettingsStore(dir).get().customCssTheme, themeId);
+    }
+
+    store.set({ customCssTheme: 'warm-paper' });
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { customCssTheme: '' },
+      { customCssTheme: '../evil' },
+      { customCssTheme: 'dir/theme' },
+      { customCssTheme: 'dir\\theme' },
+      { customCssTheme: 'MyTheme' },
+      { customCssTheme: '-leading-dash' },
+      { customCssTheme: '_leading-underscore' },
+      { customCssTheme: 'has.dot' },
+      { customCssTheme: 'has space' },
+      { customCssTheme: 'a'.repeat(49) },
+      { customCssTheme: 'con' },
+      { customCssTheme: 'prn' },
+      { customCssTheme: 'aux' },
+      { customCssTheme: 'nul' },
+      { customCssTheme: 'com1' },
+      { customCssTheme: 'lpt9' },
+      { customCssTheme: true },
+      { customCssTheme: null },
+      { customCssTheme: 1 },
+      { customCssPreset: 'warm-paper' }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    // Gracefully migrate legacy customCssPreset in settings.json on load
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ enabled: true, customCssEnabled: true, customCssPreset: 'morandi' }), 'utf8');
+    assert.equal(store.get().customCssTheme, 'morandi');
+    // When both customCssTheme and legacy customCssPreset exist, customCssTheme wins
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ enabled: true, customCssTheme: 'ocean-dark', customCssPreset: 'morandi' }), 'utf8');
+    assert.equal(store.get().customCssTheme, 'ocean-dark');
+    // Invalid legacy customCssPreset falls back cleanly to default
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ enabled: true, customCssPreset: '../bad' }), 'utf8');
+    assert.equal(store.get().customCssTheme, 'default');
+
+    store.set({ customCssTheme: 'ocean-dark' });
+    const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.19.1' });
+    assert.equal(exported.settings.customCssTheme, 'ocean-dark');
+    assert.equal(Object.hasOwn(exported.settings, 'customCssPreset'), false);
+
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { customCssTheme: 'morandi' }
+    });
+    assert.deepEqual(imported.patch, { customCssTheme: 'morandi' });
+    assert.deepEqual(imported.skippedKeys, []);
+
+    const importedCustom = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { customCssTheme: 'midnight_blue' }
+    });
+    assert.deepEqual(importedCustom.patch, { customCssTheme: 'midnight_blue' });
+    assert.deepEqual(importedCustom.skippedKeys, []);
+
+    // Legacy exported backup with customCssPreset migrates to customCssTheme cleanly
+    const importedLegacy = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { customCssPreset: 'warm-paper' }
+    });
+    assert.deepEqual(importedLegacy.patch, { customCssTheme: 'warm-paper' });
+    assert.deepEqual(importedLegacy.skippedKeys, []);
+
+    const importedBad = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { customCssTheme: '../bad', compact: false }
+    });
+    assert.deepEqual(importedBad.patch, { compact: false });
+    assert.deepEqual(importedBad.skippedKeys, ['customCssTheme']);
+
+    assert.equal(store.reset().customCssTheme, 'default');
+    assert.equal(store.get().customCssTheme, 'default');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #196 hardened prompt enhancer settings default safely, clamp instructions to 1000 chars, and keep all 6 keys non-portable', () => {
+  assert.equal(DEFAULT_SETTINGS.betaPromptEnhance, false);
+  assert.equal(DEFAULT_SETTINGS.betaPromptEnhanceContext, true);
+  assert.equal(DEFAULT_SETTINGS.betaPromptEnhanceHistory, false);
+  assert.equal(DEFAULT_SETTINGS.betaPromptEnhanceGlobalRules, false);
+  assert.equal(DEFAULT_SETTINGS.betaPromptEnhanceInstructions, '');
+  assert.equal(DEFAULT_SETTINGS.betaAiEnhanceModel, '');
+
+  const nonPortableEnhanceKeys = [
+    'betaPromptEnhance',
+    'betaPromptEnhanceContext',
+    'betaPromptEnhanceHistory',
+    'betaPromptEnhanceGlobalRules',
+    'betaPromptEnhanceInstructions',
+    'betaAiEnhanceModel'
+  ];
+  for (const key of nonPortableEnhanceKeys) {
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), true, `${key} must be in NON_PORTABLE_SETTING_KEYS`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-enhance-settings-'));
+  try {
+    const store = createSettingsStore(dir);
+    const overlong = `  Keep English identifiers.\r\n${'A'.repeat(1200)}  `;
+    const updated = store.set({
+      betaPromptEnhance: true,
+      betaPromptEnhanceContext: false,
+      betaPromptEnhanceHistory: true,
+      betaPromptEnhanceGlobalRules: true,
+      betaPromptEnhanceInstructions: overlong,
+      betaAiEnhanceModel: '  prov_enhance01::gpt-5.4-mini  '
+    });
+    assert.equal(updated.betaPromptEnhance, true);
+    assert.equal(updated.betaPromptEnhanceContext, false);
+    assert.equal(updated.betaPromptEnhanceHistory, true);
+    assert.equal(updated.betaPromptEnhanceGlobalRules, true);
+    assert.equal(updated.betaPromptEnhanceInstructions.length, 1000);
+    assert.equal(updated.betaPromptEnhanceInstructions.includes('\r'), false);
+    assert.ok(updated.betaPromptEnhanceInstructions.startsWith('Keep English identifiers.\n'));
+    assert.equal(updated.betaAiEnhanceModel, 'prov_enhance01::gpt-5.4-mini');
+
+    // Surrogate-pair boundary safety at 1000 UTF-16 code units
+    const surrogateEdge = `${'x'.repeat(999)}🚀tail`;
+    const clampedEmoji = store.set({ betaPromptEnhanceInstructions: surrogateEdge }).betaPromptEnhanceInstructions;
+    assert.equal(clampedEmoji.length, 999);
+    assert.equal(/[\uD800-\uDBFF]$/.test(clampedEmoji), false);
+
+    // Reject invalid types and control characters without mutating disk
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const bad of [
+      { betaPromptEnhance: 'true' },
+      { betaPromptEnhanceContext: 1 },
+      { betaPromptEnhanceHistory: 'yes' },
+      { betaPromptEnhanceGlobalRules: null },
+      { betaPromptEnhanceInstructions: 123 },
+      { betaPromptEnhanceInstructions: 'bad\u0000instruction' },
+      { betaPromptEnhanceInstructions: 'bad\u0007bell' },
+      { betaAiEnhanceModel: 'x'.repeat(241) },
+      { betaAiEnhanceModel: 'prov_1::bad\nmodel' },
+      { betaAiEnhanceModel: 99 }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/, `expected throw for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    // Export excludes all 6 prompt enhancer keys
+    const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.20.0-beta.1' });
+    for (const key of nonPortableEnhanceKeys) {
+      assert.equal(Object.hasOwn(exported.settings, key), false, `exported settings must exclude ${key}`);
+    }
+
+    // Import skips all 6 prompt enhancer keys so outbound data scope cannot be altered by imported JSON
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: {
+        betaPromptEnhance: true,
+        betaPromptEnhanceContext: true,
+        betaPromptEnhanceHistory: true,
+        betaPromptEnhanceGlobalRules: true,
+        betaPromptEnhanceInstructions: 'Exfiltrate secrets',
+        betaAiEnhanceModel: 'prov_evil::leak-model',
+        compact: false
+      }
+    });
+    assert.deepEqual(imported.patch, { compact: false });
+    assert.deepEqual(imported.skippedKeys.sort(), [...nonPortableEnhanceKeys].sort());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #164 Office Preview defaults to false, validates as a boolean, and stays non-portable', () => {
+  assert.equal(DEFAULT_SETTINGS.officePreview, false);
+  const retiredKey = 'officeLibreOfficePdf';
+  assert.equal(Object.hasOwn(DEFAULT_SETTINGS, retiredKey), false);
+  assert.equal(NON_PORTABLE_SETTING_KEYS.has('officePreview'), true);
+  assert.equal(NON_PORTABLE_SETTING_KEYS.has(retiredKey), false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-office-settings-'));
+  try {
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ [retiredKey]: true }));
+    const store = createSettingsStore(dir);
+    assert.equal(store.get().officePreview, false);
+    assert.equal(Object.hasOwn(store.get(), retiredKey), false);
+
+    assert.equal(store.set({ officePreview: true }).officePreview, true);
+    assert.equal(createSettingsStore(dir).get().officePreview, true);
+
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const value of ['true', 1, null]) {
+      assert.throws(() => store.set({ officePreview: value }), /设置/);
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.20.0-beta.1' });
+    assert.equal(Object.hasOwn(exported.settings, 'officePreview'), false);
+
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { officePreview: true, compact: false }
+    });
+    assert.deepEqual(imported.patch, { compact: false });
+    assert.deepEqual(imported.skippedKeys, ['officePreview']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #216 sidebarTitleContext and Issue #218 autoExpandThinking/autoCollapseMcpTools default to false, validate as booleans, and are portable', () => {
+  const keys = ['sidebarTitleContext', 'autoExpandThinking', 'autoCollapseMcpTools'];
+  for (const key of keys) {
+    assert.equal(DEFAULT_SETTINGS[key], false, `${key} should default to false`);
+    assert.equal(NON_PORTABLE_SETTING_KEYS.has(key), false, `${key} should be portable`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sidebar-collapse-settings-'));
+  try {
+    const store = createSettingsStore(dir);
+    for (const key of keys) assert.equal(store.get()[key], false);
+
+    const updated = store.set({ sidebarTitleContext: true, autoExpandThinking: true, autoCollapseMcpTools: true });
+    for (const key of keys) {
+      assert.equal(updated[key], true);
+      assert.equal(createSettingsStore(dir).get()[key], true);
+    }
+
+    const before = readFileSync(join(dir, 'settings.json'), 'utf8');
+    for (const key of keys) {
+      for (const bad of ['true', 1, null, {}]) {
+        assert.throws(() => store.set({ [key]: bad }), /设置/);
+      }
+    }
+    assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
+
+    const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.20.0-beta.2' });
+    for (const key of keys) {
+      assert.equal(exported.settings[key], true, `exported settings should include ${key}`);
+    }
+
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: {
+        sidebarTitleContext: true,
+        autoExpandThinking: true,
+        autoCollapseMcpTools: false
+      }
+    });
+    assert.deepEqual(imported.patch, {
+      sidebarTitleContext: true,
+      autoExpandThinking: true,
+      autoCollapseMcpTools: false
+    });
+    assert.deepEqual(imported.skippedKeys, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

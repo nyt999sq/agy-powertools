@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSshHostAccountsManager, sshAccountsFilePath } from '../lib/ssh-accounts-store.mjs';
 import { createSshAccountStore } from '../lib/ssh-account.mjs';
-import { extractCredentialMeta, sshVaultTargetFor } from '../lib/credential-vault.mjs';
+import { extractCredentialMeta, sshHostScope, sshVaultTargetFor } from '../lib/credential-vault.mjs';
+import { startNativeIntegration } from '../lib/native-host.mjs';
 
 function makeEnvelope(email, refreshToken, scope = 'scope-default') {
   const tokenJson = JSON.stringify({
@@ -410,6 +411,200 @@ test('createSshHostAccountsManager gracefully degrades to Scheme A read-only mod
     assert.equal(autoPick.candidate, null);
     assert.equal(autoPick.sshManaged, false);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('native host isolates SSH quota samples and defers auto-switch when another window shares busy credentials', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-host-ssh-accts-'));
+  const portFile = join(dir, 'port');
+  writeFileSync(portFile, '12349\n');
+  const originalFetch = globalThis.fetch;
+  const targets = [
+    { id: 'local-1', type: 'page', title: 'Local - Antigravity', url: 'https://127.0.0.1:5021/c/c-local', webSocketDebuggerUrl: 'ws://127.0.0.1:12349/devtools/page/local' },
+    { id: 'ssh-1', type: 'page', title: 'Proj - Antigravity (SSH: myserver)', url: 'https://127.0.0.1:5022/c/c-remote', webSocketDebuggerUrl: 'ws://127.0.0.1:12349/devtools/page/ssh' },
+    { id: 'ssh-unresolved', type: 'page', title: 'Loading - Antigravity', url: 'https://127.0.0.1:5023/c/c-pending', webSocketDebuggerUrl: 'ws://127.0.0.1:12349/devtools/page/ssh-unresolved' },
+    { id: 'ssh-alias', type: 'page', title: 'Other - Antigravity (SSH: alias)', url: 'https://127.0.0.1:5024/c/c-other', webSocketDebuggerUrl: 'ws://127.0.0.1:12349/devtools/page/ssh-alias' }
+  ];
+  globalThis.fetch = async () => ({ json: async () => targets });
+
+  const localCalls = [];
+  const sshCalls = [];
+  const clientsByEndpoint = new Map();
+  const now = Date.now();
+  const serverScopes = ['a'.repeat(64)];
+  let aliasScopes = serverScopes;
+  let aliasBusy = true;
+  let stop;
+  try {
+    stop = startNativeIntegration({
+      portFile,
+      dataDir: dir,
+      env: { ANTIGRAVITY_APP_DATA_DIR: join(dir, 'local-app-data') },
+      onStatus() {},
+      parseSessionData: id => ({ conversationId: id, contextWindow: { usedTokens: 0, maxTokens: 1000, models: [] }, telemetry: {}, turns: [], requests: [], errors: [], progress: { status: 'complete', tasks: [] } }),
+      accountsStore: {
+        list() { localCalls.push('list'); return { activeId: 'local-a', accounts: [{ id: 'local-a', email: 'local@example.com' }], vaultSupported: true }; },
+        syncActive() { localCalls.push('syncActive'); return { activeId: 'local-a', accounts: [], vaultSupported: true, canRecordQuota: true, confirmedQuotaEmail: 'local@example.com' }; },
+        canRecordQuota() { return true; }
+      },
+      remoteTelemetry: {
+        async accountInspect() { return { credentialScopes: aliasScopes }; },
+        async dashboard() {
+          return {
+            remoteAccount: { email: 'remote@example.com', tokenMtimeMs: now - 30_000 },
+            requests: [
+              { id: 'before-login', model: 'Gemini 4 Neon (High)', inputTokens: 1000, timestampMs: now - 60_000 },
+              { id: 'after-login', model: 'Gemini 4 Neon (High)', inputTokens: 1000, timestampMs: now - 1000 }
+            ]
+          };
+        }
+      },
+      sshHostAccountsStore: {
+        async list(host) { sshCalls.push(['list', host]); return { isRemoteSsh: true, sshHost: host, sshManaged: true, vaultSupported: true, activeId: 'ssh-a', accounts: [{ id: 'ssh-a', email: 'remote@example.com' }] }; },
+        async syncActive(host, snap) { sshCalls.push(['syncActive', host, snap?.email]); return { isRemoteSsh: true, sshHost: host, sshManaged: true, vaultSupported: true, activeId: 'ssh-a', accounts: [{ id: 'ssh-a', email: snap?.email || '' }] }; },
+        async switchAccount(host, id, { auto, canAutoSwitch }) {
+          if (auto && !await canAutoSwitch(serverScopes)) return { autoSwitchDeferred: true };
+          sshCalls.push(['switchAccount', host, id]);
+          return { ok: true, sshReconnectRequired: true, sshHost: host, isRemoteSsh: true, sshManaged: true, activeId: id, accounts: [] };
+        },
+        canRecordQuota() { return true; }
+      },
+      discover: async () => ['sampleNativeName'],
+      connect: async endpoint => {
+        const isSsh = endpoint.endsWith('/ssh');
+        const isAlias = endpoint.endsWith('/ssh-alias');
+        const sshHost = isAlias ? 'alias' : (isSsh ? 'myserver' : '');
+        const isUnresolved = endpoint.endsWith('/ssh-unresolved');
+        const listeners = new Set();
+        const replies = [];
+        const client = {
+          listeners,
+          replies,
+          onEvent(fn) { listeners.add(fn); },
+          emit(event) { return Promise.all([...listeners].map(fn => fn(event))); },
+          socket: { addEventListener() {}, close() {} },
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame' } } };
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script-1' };
+            if (method === 'Runtime.evaluate') {
+              const expr = String(params.expression || '');
+              if (expr.includes('navigator.userAgent')) {
+                return {
+                  result: {
+                    value: {
+                      ua: 'Mozilla/5.0 Antigravity/2.34.0',
+                      sshKind: (sshHost || isUnresolved) ? 'ssh' : '',
+                      sshHost,
+                      title: sshHost ? `Proj - Antigravity (SSH: ${sshHost})` : 'Antigravity'
+                    }
+                  }
+                };
+              }
+              if (expr.includes('ssh.getState')) {
+                return { result: { value: { sshHost, title: '' } } };
+              }
+              if (expr.includes('adapter.runningConversationIds()')) {
+                return { result: { value: !(isAlias && aliasBusy) } };
+              }
+              if (expr.includes('globalThis.__agyPowertoolsReceive')) {
+                const m = expr.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+                if (m) replies.push({ id: Number(m[1]), payload: JSON.parse(m[2]) });
+                return { result: { value: true } };
+              }
+              return { result: { value: false } };
+            }
+            return {};
+          }
+        };
+        clientsByEndpoint.set(endpoint, client);
+        return client;
+      }
+    });
+
+    await stop.ready;
+    const localClient = clientsByEndpoint.get('ws://127.0.0.1:12349/devtools/page/local');
+    const sshClient = clientsByEndpoint.get('ws://127.0.0.1:12349/devtools/page/ssh');
+    const unresolvedClient = clientsByEndpoint.get('ws://127.0.0.1:12349/devtools/page/ssh-unresolved');
+    const aliasClient = clientsByEndpoint.get('ws://127.0.0.1:12349/devtools/page/ssh-alias');
+    for (const [c, orig] of [
+      [localClient, 'https://127.0.0.1:5021'],
+      [sshClient, 'https://127.0.0.1:5022'],
+      [unresolvedClient, 'https://127.0.0.1:5023'],
+      [aliasClient, 'https://127.0.0.1:5024']
+    ]) {
+      await c.emit({ method: 'Runtime.executionContextCreated', params: { context: { id: 10, origin: orig, auxData: { isDefault: true, frameId: 'main-frame' } } } });
+    }
+    const rpc = async (client, id, body) => {
+      await client.emit({
+        method: 'Runtime.bindingCalled',
+        params: { name: '__agyPowertoolsHost', executionContextId: 10, payload: JSON.stringify({ id, ...body }) }
+      });
+      return client.replies.find(r => r.id === id)?.payload;
+    };
+
+    // Enable multiAccount
+    await rpc(localClient, 1, { method: 'settings.set', settings: { multiAccount: true } });
+
+    const localList = await rpc(localClient, 2, { method: 'accounts.list' });
+    assert.equal(localList.accounts[0].email, 'local@example.com');
+
+    const sshList = await rpc(sshClient, 3, { method: 'accounts.list' });
+    assert.equal(sshList.isRemoteSsh, true);
+    assert.equal(sshList.sshHost, 'myserver');
+    assert.equal(sshList.sshManaged, true);
+    assert.equal(sshList.accounts[0].email, 'remote@example.com');
+
+    const sshSync = await rpc(sshClient, 4, { method: 'accounts.syncActive', snapshot: { email: 'remote@example.com' } });
+    assert.equal(sshSync.sshHost, 'myserver');
+
+    const sshSwitch = await rpc(sshClient, 5, { method: 'accounts.switch', accountId: 'ssh-b' });
+    assert.equal(sshSwitch.sshReconnectRequired, true);
+    assert.equal(sshSwitch.sshHost, 'myserver');
+
+    // Unresolved SSH window MUST NOT fall through to local accountsStore!
+    const localCallsBefore = localCalls.length;
+    const unresolvedList = await rpc(unresolvedClient, 6, { method: 'accounts.list' });
+    assert.equal(unresolvedList.isRemoteSsh, true);
+    assert.equal(unresolvedList.sshManaged, false);
+    assert.equal(localCalls.length, localCallsBefore);
+    const unresolvedSwitch = await rpc(unresolvedClient, 7, { method: 'accounts.switch', accountId: 'local-a' });
+    assert.match(unresolvedSwitch.error, /SSH/);
+    assert.equal(localCalls.length, localCallsBefore);
+
+    const autoSwitch = { method: 'accounts.switch', accountId: 'ssh-a', auto: true };
+    assert.equal((await rpc(sshClient, 8, autoSwitch)).autoSwitchDeferred, true);
+    aliasScopes = ['b'.repeat(64)];
+    assert.equal((await rpc(sshClient, 9, autoSwitch)).sshReconnectRequired, true);
+    aliasScopes = serverScopes;
+    aliasBusy = false;
+    assert.equal((await rpc(sshClient, 10, autoSwitch)).sshReconnectRequired, true);
+    assert.deepEqual(sshCalls, [
+      ['list', 'myserver'],
+      ['syncActive', 'myserver', 'remote@example.com'],
+      ['switchAccount', 'myserver', 'ssh-b'],
+      ['switchAccount', 'myserver', 'ssh-a'],
+      ['switchAccount', 'myserver', 'ssh-a']
+    ]);
+
+    await rpc(localClient, 11, { method: 'accounts.syncActive', snapshot: { email: 'local@example.com' } });
+    const quota = (bucketId, accountKey) => ({
+      method: 'quota.observe', accountKey,
+      groups: [{ displayName: 'Gemini', buckets: [{ bucketId, remainingFraction: 0.5, resetTimeMs: now + 600_000 }] }]
+    });
+    const remoteQuota = await rpc(sshClient, 12, quota('gemini-remote', 'remote@example.com'));
+    assert.equal(remoteQuota.estimates[0].observedRequests, 1);
+    await rpc(aliasClient, 13, quota('gemini-alias', 'remote@example.com'));
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'account-timeline.json'))).map(row => row.email), ['local@example.com']);
+    for (const [host, id] of [['myserver', 'gemini-remote'], ['alias', 'gemini-alias']]) {
+      const samples = JSON.parse(readFileSync(join(dir, 'ssh-quota', sshHostScope(host), 'quota-samples.json')));
+      assert.deepEqual(samples.map(row => row.id), [`remote@example.com::${id}`]);
+    }
+    const dash = await rpc(sshClient, 14, { method: 'dashboard', accountKey: 'remote@example.com' });
+    assert.deepEqual(dash.quotaSamples.map(row => row.bucketId), ['gemini-remote']);
+  } finally {
+    await stop?.();
+    globalThis.fetch = originalFetch;
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -28,7 +28,8 @@ Call these 3 tools directly with `call_mcp_tool`:
    - Arguments: `prompt` (required), plus optional `target`, `systemPrompt`, `reasoningEffort` (for Codex targets), `timeoutMs`.
 3. `external_worker_run`
    - Full autonomous workspace subagent with background execution, live session persistence, diff tracking, and context window / tok/s telemetry.
-   - Arguments: `prompt` (required unless `waitOnly: true` with `sessionId`), plus optional `target`, `sessionId` (to wait on a running worker or continue a finished Direct-API/Codex session with full history), `role`, `cwd`, `permission`, `reasoningEffort` (for Codex targets), `maxSteps`, `timeoutMs` (total background execution ceiling, default `1800000` = 30 min, max `3600000` = 60 min, plus a 5-min inactivity watchdog), `waitMs` (per-call wait slice, default `120000` = 2 min, clamped `50..150000`), and `waitOnly` (boolean, default `false`).
+   - Always pass `prompt` and the absolute project `cwd` when starting a worker or following up on a finished session. For `waitOnly: true`, pass the `sessionId` and omit `prompt` and `cwd`.
+   - Optional arguments include `target`, `sessionId`, `role`, `permission`, `reasoningEffort` (for Codex targets), `maxSteps`, `timeoutMs` (total background execution time), `waitMs` (per-call wait), and `async` (boolean, uses `waitMs: 0` unless a positive `waitMs` is supplied).
 
 ## 3. Target Formats and Exact Model Slugs
 
@@ -42,17 +43,17 @@ Call these 3 tools directly with `call_mcp_tool`:
 
 Antigravity enforces a hard 3-minute (`180s`) deadline per MCP tool call. To prevent long-running tasks (such as deep `GPT-6.2-Astra (high)` coding or refactoring runs) from being killed mid-work:
 
-- **Decoupled background execution**: `external_worker_run` runs the worker in the background with a generous total execution ceiling (`timeoutMs`, default `1800000` = 30 min, up to `3600000` = 60 min, paired with a 5-min inactivity watchdog) while each MCP call waits up to `waitMs` (default `120000` = 2 min, max `150000`).
+- **Decoupled background execution**: `external_worker_run` runs the worker in the background with a total execution ceiling (`timeoutMs`, default `1800000` = 30 min, up to `3600000` = 60 min, paired with a 5-min inactivity watchdog). Each MCP call waits up to `waitMs`, which defaults to `120000` and clamps positive values to `50..150000`. Use `waitMs: 0` to return immediately.
 - **Fast tasks (< `waitMs`)**: complete and return `{ ok: true, status: "completed", text, touchedFiles, ... }` in a single tool call with zero extra round trips.
 - **Long tasks (> `waitMs`)**: cleanly yield `{ ok: true, status: "running", stillRunning: true, sessionId, phase, step, durationMs, contextWindow, usage, touchedFiles, resumeCommand, message }` without aborting the running worker.
-- **Continue waiting with `waitOnly: true`**: whenever a call returns `stillRunning: true`, call `external_worker_run({ sessionId, waitOnly: true })` (omitting `prompt`) to re-attach and wait for the next slice until `status: "completed"` (repeat as needed for multi-minute runs).
+- **Continue waiting with `waitOnly: true`**: whenever a call returns `stillRunning: true`, call `external_worker_run({ sessionId, waitOnly: true })` to wait for the next slice or retrieve the final result. Add `waitMs: 0` to check status immediately.
 - **Never re-send the prompt or treat `stillRunning: true` as a failure**: re-sending the prompt is unnecessary because the worker is still making progress in the background. You can also inspect live running workers anytime via `external_list_workers`, or explicitly stop a worker from the Powertools UI Stop button.
 
 ## 5. Parallel Tasks and Multi-Turn Follow-Ups
 
 - **Fresh task**: call `external_worker_run({ prompt, cwd, role, permission })` (omit `target` to use the user's configured default target).
-- **Parallel tasks**: issue multiple `call_mcp_tool` calls to `external_worker_run` or `external_ask` in the same turn to run independent workers concurrently. If any parallel worker yields `stillRunning: true`, call `external_worker_run({ sessionId, waitOnly: true })` in parallel for each remaining active `sessionId`.
-- **Follow-up on a finished session**: once a session has finished, pass its `sessionId` and a new `prompt` into `external_worker_run({ sessionId, prompt })` to continue that session automatically (Direct-API replays persisted messages; Native Codex runs `codex exec resume` on the stored thread ID).
+- **Parallel tasks**: launch each independent worker with `external_worker_run({ prompt, cwd, waitMs: 0 })`. You can use `async: true` in place of `waitMs: 0`. This lets workers run concurrently even when Antigravity dispatches MCP calls serially. Launch all workers first, then call `external_worker_run({ sessionId, waitOnly: true })` for each active session to collect its result.
+- **Follow-up on a finished session**: call `external_worker_run({ sessionId, prompt, cwd })` with a new prompt and the absolute workspace path. Direct-API replays persisted messages. Native Codex runs `codex exec resume` on the stored thread ID.
 
 ## 6. Permission Ceiling and Disabled State
 

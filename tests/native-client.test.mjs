@@ -3,6 +3,41 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
+test('sidebar title prefixes use the creation date and known project without updating the title', () => {
+  const createdTime = { seconds: new Date(2026, 11, 1, 12).getTime() / 1000 };
+  const state = {
+    projects: { projects: { 'sample-project': { name: 'Example project' } } },
+    trajectorySummaries: { summaries: {
+      a: { createdTime, annotations: { title: 'Write release notes' }, trajectoryMetadata: { projectId: 'sample-project' } },
+      b: { createdTime, summary: 'Check docs', trajectoryMetadata: { workspaceFolderAbsoluteUri: 'file:///example/Docs%20project' } },
+      c: { createdTime, summary: 'Review tests' },
+      d: { createdTime, summary: '12-01 Example project｜Already formatted' },
+      e: { createdTime, summary: 'Example project｜Retitle examples', trajectoryMetadata: { projectId: 'sample-project' } },
+      f: { lastModifiedTime: createdTime, summary: 'Missing creation date' },
+      g: { createdTime, summary: 'Not requested' }
+    } }
+  };
+  const store = { getState: () => state, dispatch: () => assert.fail('Display formatting must not write to the store') };
+  const element = { '__reactFiber$fixture': { tag: 10, memoizedProps: { value: { store } } } };
+  const context = vm.createContext({ document: { querySelector: () => element } });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+  assert.equal(typeof adapter.sidebarTitlePrefixes, 'function');
+  assert.equal(typeof adapter.switchAccountLoginToAuthCode, 'function');
+  assert.equal(typeof adapter.workspaceUri, 'function');
+  assert.equal(typeof adapter.workspaceUris, 'function');
+  assert.equal(typeof adapter.readComposerDraft, 'function');
+  const prefixes = adapter.sidebarTitlePrefixes(['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.deepEqual(JSON.parse(JSON.stringify(Object.fromEntries(prefixes))), {
+    a: { date: '12-01', project: 'Example project' },
+    b: { date: '12-01', project: 'Docs project' },
+    c: { date: '12-01', project: '' },
+    e: { date: '12-01', project: '' }
+  });
+  assert.equal(state.trajectorySummaries.summaries.a.annotations.title, 'Write release notes');
+  assert.deepEqual(Object.fromEntries(adapter.sidebarTitlePrefixes(null)), {});
+});
+
 test('execution snapshot reads native lifecycle only for the requested conversation',()=>{
   let snapshot={conversationId:'current',status:2,turns:[{startStepIndex:7}],executorMetadata:{terminationReason:0}};
   const value={cascadeContext:{state:{agentStateProvider:{getState:()=>snapshot}}}};
@@ -12,6 +47,69 @@ test('execution snapshot reads native lifecycle only for the requested conversat
   assert.deepEqual(JSON.parse(JSON.stringify(context.__agyNativeAdapter.executionState('current'))),{conversationId:'current',status:2,turnStartStepIndex:7,terminationReason:0});
   assert.equal(context.__agyNativeAdapter.executionState('other'),null);
   snapshot={...snapshot,turns:[]};assert.equal(context.__agyNativeAdapter.executionState('current'),null);
+});
+
+test('SSH reconnect continues after explicit failures and requests manual reconnect when exhausted', async () => {
+  const calls = [];
+  const sshRemote = {
+    reconnect() { calls.push('reconnect'); return false; },
+    restart() { calls.push('restart'); return { ok: false }; },
+    connect() { calls.push('connect'); return { ok: false }; }
+  };
+  const context = vm.createContext({ sshRemote, document: { querySelector: () => null } });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+  assert.equal((await adapter.reconnectSshWindow('dev')).manualReconnectRequired, true);
+  assert.deepEqual(calls, ['reconnect', 'restart', 'connect']);
+  sshRemote.restart = () => ({ ok: true });
+  assert.equal((await adapter.reconnectSshWindow('dev')).method, 'sshRemote.restart');
+});
+
+test('SSH reconnect fallback chain covers reload, getState host connect, allowHostConnect false, and location.reload', async () => {
+  const calls = [];
+  let reloaded = 0;
+  let headOk = true;
+  const sshRemote = {
+    reconnect() { calls.push('reconnect'); throw new Error('boom'); },
+    restart() { calls.push('restart'); return false; },
+    reload() { calls.push('reload'); return { ok: true }; },
+    async getState() { calls.push('getState'); return { currentHost: '  state-host  ' }; },
+    connect(host) { calls.push(`connect:${host}`); return { ok: true }; }
+  };
+  const context = vm.createContext({
+    sshRemote,
+    setTimeout: fn => fn(),
+    fetch: async (url, init) => {
+      calls.push(`fetch:${init?.method}:${url}:${init?.cache}`);
+      return { ok: headOk };
+    },
+    location: { reload() { reloaded += 1; } },
+    document: { querySelector: () => null }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // 1. Falls through thrown reconnect & false restart to sshRemote.reload
+  assert.deepEqual(JSON.parse(JSON.stringify(await adapter.reconnectSshWindow('dev'))), { reconnected: true, method: 'sshRemote.reload' });
+  assert.deepEqual(calls, ['reconnect', 'restart', 'reload']);
+
+  // 2. Falls through reload failure to sshRemote.connect using getState().currentHost when hostHint is blank
+  calls.length = 0;
+  sshRemote.reload = () => { calls.push('reload'); return { ok: false }; };
+  assert.deepEqual(JSON.parse(JSON.stringify(await adapter.reconnectSshWindow(''))), { reconnected: true, method: 'sshRemote.connect' });
+  assert.deepEqual(calls, ['reconnect', 'restart', 'reload', 'getState', 'connect:state-host']);
+
+  // 3. allowHostConnect: false skips sshRemote.connect and falls back to HEAD /main.js + location.reload()
+  calls.length = 0;
+  assert.deepEqual(JSON.parse(JSON.stringify(await adapter.reconnectSshWindow('dev', { allowHostConnect: false }))), { reconnected: true, method: 'location.reload' });
+  assert.equal(reloaded, 1);
+  assert.deepEqual(calls, ['reconnect', 'restart', 'reload', 'fetch:HEAD:/main.js:no-store']);
+
+  // 4. Failed HEAD /main.js does not reload and returns manualReconnectRequired: true
+  calls.length = 0;
+  headOk = false;
+  assert.deepEqual(JSON.parse(JSON.stringify(await adapter.reconnectSshWindow('dev', { allowHostConnect: false }))), { reconnected: false, manualReconnectRequired: true });
+  assert.equal(reloaded, 1);
 });
 
 test('executionState surfaces SYSTEM_MESSAGE wakeup origin, notFullyIdle, and active subagents',()=>{
@@ -1368,6 +1466,177 @@ test('runtime option setters survive early boot before conversation service moun
     Array.from(sentPayloads[0].cascadeConfig.plannerConfig.promptSectionCustomizationConfig.appendPromptSections, p => p.title),
     ['powertools_stage_updates', 'powertools_efficient_io']
   );
+
+  adapter.dispose();
+});
+
+test('PR #196 composer draft helpers resolve workspaceUri and propagate boolean failures in replaceComposerText and restoreComposerSnapshot', () => {
+  let currentState = {
+    toJSON: () => ({
+      root: {
+        type: 'root',
+        children: [
+          {
+            type: 'paragraph',
+            children: [
+              { type: 'text', text: 'Check ' },
+              { type: 'mention', mentionName: 'settings.mjs' },
+              { type: 'linebreak' },
+              { type: 'text', text: 'carefully' }
+            ]
+          },
+          {
+            type: 'paragraph',
+            children: [{ type: 'text', text: 'and run tests' }]
+          }
+        ]
+      }
+    })
+  };
+  let throwOnSet = false;
+  let returnFalseOnSet = false;
+  let throwOnParse = false;
+  let throwOnBuild = false;
+
+  const lexicalEditor = {
+    getEditorState: () => currentState,
+    setEditorState(next) {
+      if (throwOnSet) throw new Error('setEditorState failed');
+      if (returnFalseOnSet) return false;
+      currentState = next;
+      return true;
+    },
+    focus() {}
+  };
+
+  const summaries = {
+    'conv-1': {
+      trajectoryMetadata: {
+        workspaces: [{ workspaceFolderAbsoluteUri: 'file:///workspace/alpha' }]
+      }
+    },
+    'conv-proj': {
+      projectId: 'proj-2',
+      lastModifiedTime: { seconds: 200 },
+      trajectoryMetadata: {
+        projectId: 'proj-2',
+        workspaces: [{ workspaceFolderAbsoluteUri: 'file:///workspace/beta' }]
+      }
+    }
+  };
+  const reduxStore = {
+    getState: () => ({
+      trajectorySummaries: { summaries },
+      projects: { projects: { 'proj-3': { folderUri: 'file:///workspace/gamma' } } }
+    }),
+    dispatch() {}
+  };
+  const inputBoxEl = {
+    closest: () => inputBoxEl,
+    matches: () => false,
+    querySelector: () => null,
+    '__reactFiber$composer': {
+      tag: 10,
+      type: {},
+      memoizedProps: { value: { store: reduxStore } },
+      return: {
+        tag: 10,
+        type: {},
+        memoizedProps: {
+          value: {
+            inputBoxRef: { current: { lexicalRef: { current: lexicalEditor } } },
+            getLexicalEditor: () => lexicalEditor
+          }
+        },
+        return: null
+      }
+    }
+  };
+
+  const loc = { pathname: '/c/conv-1', search: '' };
+  const context = vm.createContext({
+    location: loc,
+    URLSearchParams,
+    document: {
+      activeElement: inputBoxEl,
+      querySelector: () => inputBoxEl,
+      querySelectorAll: () => [inputBoxEl]
+    },
+    LN(items) {
+      if (throwOnBuild) throw new Error('LN failed');
+      const text = items?.[0]?.chunk?.value ?? '';
+      return JSON.stringify({
+        root: {
+          type: 'root',
+          children: [{ type: 'paragraph', children: [{ type: 'text', text }] }]
+        }
+      });
+    },
+    IJ(_editor, serialized) {
+      if (throwOnParse) throw new Error('IJ parse failed');
+      const parsed = typeof serialized === 'string' ? JSON.parse(serialized) : serialized;
+      return { toJSON: () => parsed };
+    }
+  });
+
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // 1. workspaceUri resolution across explicit id, active /c/<id> route, and ?project=<id>
+  assert.equal(adapter.workspaceUri('conv-1'), 'file:///workspace/alpha');
+  assert.equal(adapter.workspaceUri(''), 'file:///workspace/alpha');
+  loc.pathname = '/';
+  loc.search = '?project=proj-2';
+  assert.equal(adapter.workspaceUri(''), 'file:///workspace/beta');
+  loc.search = '?project=proj-3';
+  assert.equal(adapter.workspaceUri(''), 'file:///workspace/gamma');
+  loc.search = '?project=unknown';
+  assert.equal(adapter.workspaceUri('missing'), '');
+
+  // 2. readComposerDraft reads text + Lexical snapshot cleanly
+  const initialDraft = adapter.readComposerDraft(inputBoxEl);
+  assert.equal(initialDraft.text, 'Check @settings.mjs\ncarefully\nand run tests');
+  assert.equal(typeof initialDraft.snapshot?.json, 'string');
+  assert.ok(initialDraft.snapshot?.state);
+
+  // 3. replaceComposerText succeeds when healthy and returns false (never true!) on write/binding failures
+  assert.equal(adapter.replaceComposerText('Enhanced prompt text', inputBoxEl), true);
+  assert.equal(adapter.readComposerDraft(inputBoxEl).text, 'Enhanced prompt text');
+
+  assert.equal(adapter.replaceComposerText(null, inputBoxEl), false);
+  throwOnSet = true;
+  assert.equal(adapter.replaceComposerText('Should fail set', inputBoxEl), false);
+  assert.equal(adapter.readComposerDraft(inputBoxEl).text, 'Enhanced prompt text');
+  throwOnSet = false;
+
+  returnFalseOnSet = true;
+  assert.equal(adapter.replaceComposerText('Should fail false return', inputBoxEl), false);
+  returnFalseOnSet = false;
+
+  throwOnParse = true;
+  assert.equal(adapter.replaceComposerText('Should fail IJ', inputBoxEl), false);
+  throwOnParse = false;
+
+  throwOnBuild = true;
+  assert.equal(adapter.replaceComposerText('Should fail LN', inputBoxEl), false);
+  throwOnBuild = false;
+
+  // 4. restoreComposerSnapshot returns false when Lexical snapshot apply fails (never swallows errors!)
+  throwOnParse = true;
+  assert.equal(adapter.restoreComposerSnapshot(initialDraft.snapshot, inputBoxEl), false);
+  assert.equal(adapter.readComposerDraft(inputBoxEl).text, 'Enhanced prompt text');
+  throwOnParse = false;
+
+  throwOnSet = true;
+  assert.equal(adapter.restoreComposerSnapshot(initialDraft.snapshot, inputBoxEl), false);
+  throwOnSet = false;
+
+  assert.equal(adapter.restoreComposerSnapshot({ text: 'plain only without lexical state' }, inputBoxEl), false);
+  assert.equal(adapter.restoreComposerSnapshot(null, inputBoxEl), false);
+
+  // Healthy restore brings back exact original rich draft (including @mention and linebreaks)
+  assert.equal(adapter.restoreComposerSnapshot(initialDraft.snapshot, inputBoxEl), true);
+  assert.equal(adapter.readComposerDraft(inputBoxEl).text, 'Check @settings.mjs\ncarefully\nand run tests');
 
   adapter.dispose();
 });

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {runInNewContext} from 'node:vm';
 import {startNativeIntegration,declaredNativeNames,isSwarmTarget,swarmI18nSource} from '../lib/native-host.mjs';
 
 test('same window reattaches after an updater changes the origin or debug endpoint',async()=>{
@@ -153,9 +154,18 @@ test('isSwarmTarget and startNativeIntegration localize Swarm plugin iframes and
     });
     await stop.ready;
     assert.ok(swarmClientCalls.some(c => c.method === 'Runtime.evaluate' && String(c.params?.expression || '').includes('__agyLocalization')));
+    const beforeStop = swarmClientCalls.length;
     await stop();
     assert.equal(swarmClosed, true);
-    assert.ok(swarmClientCalls.some(c => c.method === 'Runtime.evaluate' && c.params?.expression === 'globalThis.__agyLocalization?.dispose()'));
+    const cleanup = [];
+    const context = {
+      __agyApplyCustomCss: (...args) => cleanup.push(['css', ...args]),
+      __agyLocalization: { dispose: () => cleanup.push(['i18n']) }
+    };
+    for (const { method, params } of swarmClientCalls.slice(beforeStop)) {
+      if (method === 'Runtime.evaluate') runInNewContext(params.expression, context);
+    }
+    assert.deepEqual(cleanup, [['css', '', false], ['i18n']]);
     assert.ok(swarmClientCalls.some(c => c.method === 'Page.removeScriptToEvaluateOnNewDocument' && c.params?.identifier === 'swarm-script-1'));
   } finally {
     globalThis.fetch = originalFetch;

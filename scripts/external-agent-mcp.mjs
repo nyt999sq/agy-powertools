@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 import {
   createExternalAgentService,
   DEFAULT_WORKER_TIMEOUT_MS,
-  MAX_WORKER_TIMEOUT_MS
+  MAX_WORKER_TIMEOUT_MS,
+  normalizeConversationId,
+  resolveParentConversationId
 } from '../lib/external-agent.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -34,11 +36,12 @@ function resolveDataDir() {
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
 }
 
-function normalizeWaitMs(raw) {
-  if (raw === undefined || raw === null || raw === '') return DEFAULT_WAIT_MS;
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) return DEFAULT_WAIT_MS;
-  return Math.min(MAX_WAIT_MS, Math.max(MIN_WAIT_MS, Math.floor(num)));
+function normalizeWaitMs(raw, asyncRequested) {
+  const num = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+  if (Number.isFinite(num) && num > 0) {
+    return Math.min(MAX_WAIT_MS, Math.max(MIN_WAIT_MS, Math.floor(num)));
+  }
+  return num === 0 || asyncRequested ? 0 : DEFAULT_WAIT_MS;
 }
 
 function normalizeWorkerTimeoutMs(raw) {
@@ -68,6 +71,10 @@ export const TOOLS = [
         forceCodexCatalog: {
           type: 'boolean',
           description: 'Optional flag to bypass the 60s cache and force-refresh local OpenAI Codex binary detection and model discovery.'
+        },
+        conversationId: {
+          type: 'string',
+          description: 'Optional Antigravity conversation ID to filter activeWorkers and recentWorkers to a single session.'
         }
       },
       additionalProperties: false
@@ -106,7 +113,7 @@ export const TOOLS = [
   },
   {
     name: 'external_worker_run',
-    description: 'Delegate a local-codebase task (reading, searching, editing, refactoring, testing, or code review) to an autonomous Direct-API or Native OpenAI Codex external subagent (子智能体 (Powertools)). Workers run in the background with a 30-minute default execution ceiling (up to 60 min, plus a 5-minute inactivity watchdog for stalled processes) while each MCP call waits up to waitMs (default 120s, max 150s) to stay safely under Antigravity 180s MCP deadlines. If a long task yields { ok: true, status: "running", stillRunning: true, sessionId }, call external_worker_run({ sessionId, waitOnly: true }) to keep waiting without restarting. Pass sessionId with prompt after completion to continue that session with full history. Permission is strictly clamped to the user configured ceiling.',
+    description: 'Delegate a local-codebase task to a Direct-API or Native OpenAI Codex external subagent (子智能体 (Powertools)). Always pass the absolute project cwd on launch or follow-up. For parallel workers, launch each with waitMs: 0 (or async: true) so workers start even when Antigravity dispatches MCP calls serially. After launching them all, pass each returned sessionId with waitOnly: true to await its result, or add waitMs: 0 for a status check. Ordinary calls default to a 120s wait (max 150s). Background workers have a 30-minute default execution timeout (max 60 min) and a 5-minute inactivity watchdog. Pass sessionId with a new prompt after completion to continue the session with full history. Permissions respect the user configured ceiling.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -128,7 +135,7 @@ export const TOOLS = [
         },
         cwd: {
           type: 'string',
-          description: 'Workspace root directory path.'
+          description: 'Always pass the absolute project workspace directory for launches and follow-ups. Omit for waitOnly status and result checks.'
         },
         permission: {
           type: 'string',
@@ -149,11 +156,19 @@ export const TOOLS = [
         },
         waitMs: {
           type: 'integer',
-          description: 'Optional maximum milliseconds to wait during this single MCP call before yielding { status: "running", stillRunning: true } while the worker continues in the background (default 120000, clamped 50..150000).'
+          description: 'Per-call wait in milliseconds (default 120000, positive values clamped to 50..150000). Set 0 to launch or check status immediately, yielding { status: "running", stillRunning: true, sessionId } if the worker is active.'
+        },
+        async: {
+          type: 'boolean',
+          description: 'When true, use waitMs: 0 unless a positive waitMs is explicitly supplied.'
         },
         waitOnly: {
           type: 'boolean',
           description: 'When true with sessionId, attach to an already-running background worker (or retrieve its completed result) without starting a new turn or requiring prompt.'
+        },
+        parentConversationId: {
+          type: 'string',
+          description: 'Optional owning Antigravity conversation ID for session-scoped display; auto-detected when omitted.'
         }
       },
       additionalProperties: false
@@ -191,11 +206,15 @@ function buildStillRunningPayload(sessionId, worker = null, job = null) {
   const backend = worker?.backend
     || (String(target).startsWith('codex::') || String(sessionId).startsWith('codex_') ? 'codex' : 'api');
 
+  const parentConversationId = normalizeConversationId(worker?.parentConversationId || job?.parentConversationId || '');
+
   return {
     ok: true,
     status: 'running',
     stillRunning: true,
     sessionId,
+    ...(worker?.runId ? { runId: worker.runId } : {}),
+    ...(parentConversationId ? { parentConversationId } : {}),
     role: worker?.role || job?.role || 'External Worker',
     backend,
     ...(target ? { target } : {}),
@@ -260,10 +279,13 @@ function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
   const steps = Number(session?.step ?? lastTurn?.steps?.length ?? worker?.step ?? 0) || 0;
   const durationMs = Number(lastTurn?.durationMs ?? session?.durationMs ?? worker?.durationMs ?? 0) || 0;
 
+  const parentConversationId = normalizeConversationId(session?.parentConversationId || worker?.parentConversationId || '');
+
   return {
     ok,
     backend,
     sessionId: session?.sessionId || worker?.sessionId || sessionId,
+    ...(parentConversationId ? { parentConversationId } : {}),
     ...(backend === 'codex' ? {
       codexSource: session?.codexSource || worker?.codexSource || '',
       codexThreadId: session?.codexThreadId || worker?.codexThreadId || '',
@@ -423,19 +445,21 @@ export function createExternalAgentMcpServer({
   }
 
   async function waitOnBackgroundJob(job, { waitMs, signal, onProgress }) {
+    if (waitMs === 0) {
+      // Let an already-settled worker record its result without waiting on a timer.
+      await Promise.resolve();
+    } else {
+      const outcome = await raceJobWithWait(job, { waitMs, signal, onProgress });
+      if (outcome.settled) {
+        pruneBackgroundJobs();
+        return outcome.result;
+      }
+    }
     if (job.done) {
       pruneBackgroundJobs();
       return job.result;
     }
-    const outcome = await raceJobWithWait(job, { waitMs, signal, onProgress });
-    if (outcome.settled) {
-      pruneBackgroundJobs();
-      return outcome.result;
-    }
-    if (job.done) {
-      pruneBackgroundJobs();
-      return job.result;
-    }
+    job.yielded = true;
     const liveWorker = readLiveWorker(job.sessionId);
     return buildStillRunningPayload(job.sessionId, liveWorker, job);
   }
@@ -494,9 +518,9 @@ export function createExternalAgentMcpServer({
     return buildStillRunningPayload(sessionId, finalStatus?.found ? finalStatus.worker : latestWorker, null);
   }
 
-  async function handleExternalWorkerRun(args, { signal, onProgress }) {
+  async function handleExternalWorkerRun(args, { signal, onProgress, meta = null }) {
     const waitOnly = args.waitOnly === true;
-    const waitMs = normalizeWaitMs(args.waitMs);
+    const waitMs = normalizeWaitMs(args.waitMs, args.async === true);
     const cleanSessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
 
     if (waitOnly) {
@@ -516,7 +540,8 @@ export function createExternalAgentMcpServer({
       const statusRes = typeof service.getWorkerStatus === 'function'
         ? service.getWorkerStatus({ sessionId: cleanSessionId })
         : null;
-      const diskDetail = readDiskDetail(cleanSessionId);
+      const worker = statusRes?.found ? statusRes.worker : null;
+      const diskDetail = worker?.status === 'running' ? null : readDiskDetail(cleanSessionId);
 
       if (!statusRes?.found && !diskDetail) {
         return {
@@ -526,13 +551,15 @@ export function createExternalAgentMcpServer({
         };
       }
 
-      const worker = statusRes?.found ? statusRes.worker : null;
       const currentStatus = worker?.status || diskDetail?.status || 'completed';
       if (currentStatus !== 'running') {
         return normalizeDiskSessionResult(cleanSessionId, diskDetail, worker);
       }
+      if (waitMs === 0) {
+        return buildStillRunningPayload(cleanSessionId, worker || diskDetail);
+      }
 
-      return await waitOnExternalDiskWorker(cleanSessionId, worker, { waitMs, signal, onProgress });
+      return await waitOnExternalDiskWorker(cleanSessionId, worker || diskDetail, { waitMs, signal, onProgress });
     }
 
     if (typeof args.prompt !== 'string' || !args.prompt.trim()) {
@@ -552,6 +579,7 @@ export function createExternalAgentMcpServer({
     }
 
     const isResume = Boolean(cleanSessionId);
+    const cwd = typeof args.cwd === 'string' ? args.cwd.trim() : '';
     const jobSessionId = isResume
       ? cleanSessionId
       : (typeof service.allocateSessionId === 'function'
@@ -562,14 +590,30 @@ export function createExternalAgentMcpServer({
       ? args.role.trim().slice(0, 80)
       : 'External Worker';
     const jobTarget = typeof args.target === 'string' ? args.target.trim() : '';
+    const existingResumeParent = isResume
+      ? normalizeConversationId(readLiveWorker(cleanSessionId)?.parentConversationId || readDiskDetail(cleanSessionId)?.parentConversationId || '')
+      : '';
+    const resolvedParentConversationId = existingResumeParent || resolveParentConversationId({
+      explicitId: args.parentConversationId || args.conversationId || '',
+      meta,
+      toolName: 'external_worker_run',
+      prompt: args.prompt,
+      role: jobRole,
+      cwd,
+      allowActiveIdFallback: Boolean(cwd),
+      sessionId: isResume ? cleanSessionId : '',
+      dataDir
+    });
 
     const job = {
       sessionId: jobSessionId,
+      parentConversationId: resolvedParentConversationId,
       startedAt: Date.now(),
       finishedAt: null,
       role: jobRole,
       target: jobTarget,
       done: false,
+      yielded: false,
       result: null,
       error: null,
       progressListeners: new Set(),
@@ -591,8 +635,10 @@ export function createExternalAgentMcpServer({
       prompt: args.prompt,
       sessionId: isResume ? cleanSessionId : '',
       ...(isResume ? {} : { initialSessionId: jobSessionId }),
+      ...(resolvedParentConversationId ? { parentConversationId: resolvedParentConversationId } : {}),
+      ...(meta ? { meta } : {}),
       role: args.role,
-      cwd: args.cwd,
+      cwd,
       permission: args.permission,
       reasoningEffort: args.reasoningEffort,
       maxSteps: args.maxSteps,
@@ -612,7 +658,7 @@ export function createExternalAgentMcpServer({
         job.done = true;
         job.finishedAt = Date.now();
         job.result = res;
-        if (res && res.ok === false && !res.sessionId && backgroundJobs.get(jobSessionId) === job) {
+        if (res?.ok === false && !res.sessionId && !job.yielded && backgroundJobs.get(jobSessionId) === job) {
           backgroundJobs.delete(jobSessionId);
         }
         pruneBackgroundJobs();
@@ -639,8 +685,10 @@ export function createExternalAgentMcpServer({
   }
 
   async function handleExternalListWorkers(args) {
+    const filterConvId = normalizeConversationId(args.conversationId || '');
     const rawList = await service.listWorkers({
-      forceCodexCatalog: Boolean(args.forceCodexCatalog)
+      forceCodexCatalog: Boolean(args.forceCodexCatalog),
+      ...(filterConvId ? { conversationId: filterConvId } : {})
     });
     const activeWorkers = Array.isArray(rawList?.activeWorkers)
       ? rawList.activeWorkers.map(worker => ({
@@ -652,8 +700,10 @@ export function createExternalAgentMcpServer({
     const seenActiveIds = new Set(activeWorkers.map(w => w?.sessionId).filter(Boolean));
     for (const [sid, job] of backgroundJobs.entries()) {
       if (job.done || seenActiveIds.has(sid)) continue;
+      if (filterConvId && normalizeConversationId(job.parentConversationId || '') !== filterConvId) continue;
       activeWorkers.unshift({
         sessionId: sid,
+        ...(job.parentConversationId ? { parentConversationId: job.parentConversationId } : {}),
         role: job.role,
         target: job.target,
         backend: job.target.startsWith('codex::') || sid.startsWith('codex_') ? 'codex' : 'api',
@@ -705,6 +755,7 @@ export function createExternalAgentMcpServer({
       } else if (name === 'external_worker_run') {
         payload = await handleExternalWorkerRun(args, {
           signal,
+          meta: (params?._meta && typeof params._meta === 'object') ? params._meta : null,
           onProgress: (progressToken !== undefined && progressToken !== null) ? onProgress : null
         });
       } else {

@@ -215,6 +215,70 @@ Her ayar **Powertools -> Ayarlar** altında canlı olarak uygulanır ve otomatik
 <a id="surum-notlari"></a>
 ## Sürüm Notları
 
+### v2.20.0-beta.3
+
+**Yeni Özellikler (Beta Ön Sürümü)**
+- `composer` İşletim sistemi dosya yöneticisinden 20 MB üzerindeki yerel dosyalar yapıştırıldığında da yerel dosya referansları ekler; farklı boyutlarda çoklu yapıştırmayı destekler ve ek yükleme sırasında sohbet değiştirilse bile hedef taslağı korur, fark (diff) yorum kutularını hariç tutar ve bağlantı kopması hatalarını bildirir (PR #211 temel alınarak uyarlanıp güçlendirildi, teşekkürler @MayIHaveK)
+- `chat` Sohbet iyileştirmeleri altına varsayılan olarak kapalı iki anahtar ekler: `Düşünme bloklarını otomatik genişlet` (elle daraltmaya saygı göstererek ana sohbetteki düşünme bloklarını üretim sırasında ve sonrasında açık tutar) ve `Tamamlanan MCP araç kartlarını otomatik daralt` (çalışan, onay bekleyen, hata veren veya elle genişletilen kartlara dokunmadan tamamlanan tüm yerel MCP araç kartlarını daraltır; #218, teşekkürler @soaringmz)
+- `sidebar` Kenar çubuğu ve düzen altına varsayılan olarak kapalı `Kenar çubuğu başlıklarında oluşturma tarihini göster` anahtarını ekler; başlıkların önünde aynı boyutta soluk tablosal `MM-DD` tarih ön eki gösterir, gruplanmış veya yerel alt başlığı bulunan satırlarda yinelenen proje adlarını gizler ve yalnızca gruplanmamış, yerel alt başlığı olmayan satırlara kısaltılmış proje adını eklerken kayıtlı başlıkları değiştirmez (PR #216 temel alınarak görünüm ve yinelenme ayıklaması uyarlandı, teşekkürler @xiaojinlucky)
+
+**Hata Düzeltmeleri**
+- `v2.19.4` sürümündeki tüm düzeltmeleri içerir (Windows güncellemelerinde `/health` zaman aşımı için çalışan işleyici doğrulaması ve yoklama sonrası PID teyidi PR #213, PowerShell `ConstrainedLanguage` kurulum düzeltmeleri ile kimlik bilgisi kasası tanılaması #210 ve işletim sistemi azaltılmış hareket ayarında 3D ilerleme küresi animasyonu #215)
+
+### v2.20.0-beta.2
+
+**Yeni Özellikler (Beta Ön Sürümü)**
+- `analytics` Yerel, önbellekteki, SSH ve eşitlenen kullanım olaylarında masaüstü (`App`) ile `agy` CLI (`CLI`) kaynaklarını işaretler; CLI kayıtları bulunduğunda kaynak filtrelerini ve satır rozetlerini otomatik gösterir ve Telemetri ve ilerleme altına `Antigravity CLI kullanımını birleştir` anahtarını ekler (varsayılan açık, değiştirildiğinde kota kontrol noktalarını yeniden hesaplar; #208, teşekkürler @zxc1518343069)
+- `accounts` Hesap Ekle penceresine yerel `authService` yetkilendirme kodu kipini kullanan manuel OAuth yetkilendirme kodu yedeği ekler; doğrudan kod veya geri dönüş URL'si yapıştırmayı destekler ve iptal edildiğinde etkin oturum durumunu geri yükler (#195, teşekkürler @xinjiajuan)
+- `beta-ai` Gelişmiş (Beta) altına mevcut özel sağlayıcıları kullanarak taslağı yerinde yeniden yazan ve tek tıkla geri yükleme sunan isteğe bağlı giriş kutusu İstem geliştirme özelliğini (`Alt+Shift+E`, varsayılan kapalı) ekler; tüm alanlarda kırpma öncesi gizli bilgi maskeleme, bağımsız varsayılan kapalı son konuşma geçmişi anahtarı, büyük/küçük harf duyarsız `.env*` ile sınırlı sembolik bağlantı denetimleri ve fail-closed SSH işleme ile güçlendirilmiştir (PR #196 temel alınarak uyarlanıp güçlendirildi, teşekkürler @nyt999sq)
+- `office-preview` Sohbet iyileştirmeleri altına yerel dosya sekmelerinde ve Sidecar'da çevrimdışı `.xlsx`, `.csv`, `.tsv` ve `.docx` görüntüleme için isteğe bağlı Office önizlemesi (Beta) özelliğini (varsayılan kapalı) ekler (sayfa içi arama, sayfalama, ana hat, yakınlaştırma ve alıntı ekleme); DOM'a eklemeden önce ekran dışı etkisiz izin listesi temizliği, çift yönlü ZIP üstbilgisi ve gerçek açılan bayt sınırları ile ana süreç çalışma alanı kök doğrulamasıyla güçlendirilmiştir (PR #164 temel alınarak uyarlanıp güçlendirildi, teşekkürler @we1jia)
+
+**Hata Düzeltmeleri**
+- `v2.19.3` sürümündeki tüm düzeltmeleri içerir (`sync --disable` ve anlık görüntü sıralaması #180, fiyatlandırılmamış model kota takibi #182 ve alt ajan `waitMs: 0`/`async: true` ile belirtilmeyen `cwd` koruması #183)
+
+### v2.19.4
+
+**Hata Düzeltmeleri**
+- `updates` Windows uygulama içi güncellemelerinde aday sidecar `/health` denetimi zaman aşımına uğradığında oluşan hatalı geri almalar düzeltildi: geri dönüş olarak yerel loopback CDP üzerinden çalışan işleyici sürümü, paket parmak izi ve sağlıklı durum doğrulaması yapılırken doğrulama öncesinde ve sonrasında aynı aday sidecar PID'sinin ve kimliğinin etkin kaldığı teyit edilir (PR #213 uyarlaması ve yoklama sonrası PID doğrulaması ile, teşekkürler @xiaojinlucky)
+- `windows` `$env:APPDATA` ve `node --version` kullanılarak `install.ps1` / `uninstall.ps1` betiklerinin PowerShell `ConstrainedLanguage` modunda hata vermesi düzeltildi; `Add-Type` ConstrainedLanguage ilkesi tarafından engellendiğinde `credential-vault` için maskelenmiş tanılama kayıtları ve yönlendirici arayüz uyarıları eklendi (#210, teşekkürler @Ceasers)
+- `progress` İşletim sisteminde azaltılmış hareket etkin olsa bile 3D görev ilerleme küresi açıkken animasyonun sürmesi sağlandı (#174 ile uyumlu); pencere odağı kaybolduğunda veya gizlendiğinde otomatik duraklatma korundu (#215, teşekkürler @Myoontyee)
+
+### v2.19.3
+
+**Hata Düzeltmeleri**
+- `sync` `set-dir --disable` veya `add-ssh --disable` verildiğinde `scripts/sync.mjs` betiğinin anında eşitleme çalıştırması düzeltildi; eşitleme koordinatöründe yerel anlık görüntü dışa aktarımları sıraya alındı ve yayımlamadan önce etkinleştirme bayrağı ile yapılandırma sürümünün yeniden denetlenmesi sağlandı (#180, teşekkürler @csszyft)
+- `quota` Fiyatlandırılmamış model isteklerinin token sayıları, istek sayıları ve kontrol noktalarından düşürülmesi durdurularak yeni eklenen modellerin yanlış uzak kullanım farkı algılaması tetiklemesi önlendi; fiyatlandırma sağlanana kadar USD tahmini duraklatılırken token tahminleri etkin tutuldu (#182, teşekkürler @csszyft)
+- `subagent` Seri MCP dağıtımı altında anında engellemeyen başlatma ve durum denetimleri için `external_worker_run` içinde `waitMs: 0` ve `async: true` desteği eklendi; belirtilmeyen `cwd` değerinin eklenti kurulum dizinine geri dönmesi önlendi (#183, teşekkürler @GavinYeow123)
+
+### v2.19.2
+
+**Yeni Özellikler**
+- `updates` **Ayarlar -> Hakkında** bölümüne SemVer 2.0 ön sürüm karşılaştırması, kanala göre önbellek yalıtımı, Kararlı kanala dönerken sürüm düşürmeme davranışı ve kompakt Beta rozetleriyle "Kararlı (Stable)" / "Beta" çift güncelleme kanalı eklendi
+- `progress` "Görev ilerlemesi" altına, düzen kaymasına yol açmadan 3D küre tuvalini devre dışı bırakıp animasyon döngüsünü temiz biçimde durduran "3D durum küresini göster" (`progressOrb`) alt anahtarı eklendi (#205, teşekkürler @lkw0831)
+
+**Hata Düzeltmeleri**
+- `updates` Powertools TUN'suz proxy ve ortam değişkeni proxy'leri ayarlanmadığında işletim sistemi proxy'sine (Windows/macOS/Linux) otomatik geri dönüş, sistem proxy'sine ulaşılamadığında ise doğrudan bağlantıya otomatik geçiş sağlandı (#203, teşekkürler @notsoabstract)
+- `sidebar` 150ms içinde ayrılma veya satır dışı hedeflere geçiş sırasında kenar çubuğu üzerine gelince yanıt önizleme kartlarının açık takılı kalması düzeltildi; işaretçi hareketi sınır korumaları ve sahipsiz kart temizliği eklendi (#207, teşekkürler @Hibioru421)
+- `sidebar` "Yerel dört nokta döndürücüyü gizle" seçeneğinin izleme grubu döndürücüsü ile etkin alt görev ve alt ajan satırı döndürücülerini gizleyememesi düzeltildi (#202, teşekkürler @foreverchen9)
+- `host` Aynı sürümün üzerine yazarak yapılan kurulumların yeniden başlatma gerekmeden arayüzü anında yeniden yüklemesi için canlı enjeksiyona `bundleHash` içerik parmak izi eklendi
+
+### v2.19.1
+
+**Yeni Özellikler**
+- `custom-css` Varsayılan olarak kapalı, kalıcı ve anında yeniden yüklenen Özel CSS düzenleyicisi (`custom.css`) ile AI istem yardımcısı eklendi (#184 / PR #187, teşekkürler `@csszyft`)
+- `subagent` Metin seçiminde açılan yüzen "Alıntıla" düğmesi ve devam mesajı giriş kutusu alıntı etiketleri, yerel daraltılabilir araç grupları, 24 öğelik LRU ayrıntı önbelleği ve tamamlananları temizleme düğmesi eklendi (PR #185, teşekkürler `@csszyft`)
+- `subagent` Kalp atışı zaman aşımı/yeniden deneme destekli 4 protokollü Direct-API SSE akışı ve model bağlam penceresi kataloğuyla otomatik bağlam sıkıştırma eklendi (PR #185, teşekkürler `@csszyft`)
+- `turn-meta` Bağımsız manuel `/compact` tur maliyeti kullanıcı balonunun altında sağa hizalı olarak gösterildi ve sıkıştırma tahminlerini bozmamak için boş, başarısız veya 429 yanıtları filtrelendi (PR #190, teşekkürler `@csszyft`)
+- `updates` **Ayarlar -> Hakkında** bölümündeki sürüm notları `docs/README_<LANG>.md` dosyalarından 12 dilin tamamı için iki dilli geri dönüş ve engellemeyen tembel yükleme desteğiyle yerelleştirildi (PR #198, teşekkürler `@nhattuan612`)
+
+**Hata Düzeltmeleri**
+- `update` Sürümler arası paket doğrulaması (`crossVersion`) ayrıştırıldı, "İndiriliyor..." durumunda takılı kalmak yerine güncelleme hatalarının doğrudan gösterilmesi sağlandı, `update-worker.log` ile ölü çalışan hızlı hata tespiti eklendi ve indirme güncelleme şeridine kapatma düğmesi yerleştirildi (#177, #193, #197 / PR #191, teşekkürler `@jakero`)
+- `subagent` Sağdaki Powertools alt ajan genel bakışı ve sabitlenmiş yan panel kesin biçimde etkin sohbete kapsamlandırıldı (boş oturum geçişlerinde otomatik gizleme, sohbet başına geri yükleme ve satır içi "Mevcut / Tümü" geçişiyle), eşzamanlı üst oturum ilişkilendirmesi güçlendirildi, kullanıcı balonu köşe kırpılması ile flex yatay taşması düzeltildi ve "Alıntıla" ile "Web Araması" için satır içi SVG simgeleri kullanıldı
+- `subagent` Windows npm genel `codex.exe` shim algılaması Store MSIX ACL ipucuyla düzeltildi (#176 / PR #186, teşekkürler `@GavinYeow123`), sabit kodlanmış `maxTokens` üst sınırları boş akıl yürütme korumasıyla kaldırıldı (PR #178, teşekkürler `@csszyft`), Gemini `thoughtSignature` ile yerel `functionCall.id` alanları açık `syntheticId` etiketiyle korundu (#181 / PR #194, teşekkürler `@BigApple12138`) ve doğrudan `http://` özel AI sağlayıcı uç noktalarına izin verildi (#201)
+- `ssh` & `translate` `lib/native-client.js` içindeki eksik `reconnectSshWindow` dışa aktarımı (#170 / PR #171, teşekkürler `@qimengdunjia`), `lib/translator.mjs` içindeki `useCache`/`kind: 'title'` ve Sidecar ayar senkronizasyonu geri yüklendi (PR #175, teşekkürler `@everlst`)
+- `accounts` Windows yeniden başlatma güvenliği güçlendirildi (Junction/reparse-point denetimleri, makbuz doğrulaması, `runSwitchExclusive` kilidi, Win32 `1168` ayrımı) ve hesap değiştirme yeniden başlatmalarında gönderilmemiş giriş kutusu taslakları VBScript olmadan korundu (#188 / PR #189, teşekkürler `@csszyft`)
+- `ui` & `i18n` Beta Ayarları bölüm başlıklarındaki yinelemeler ("Çeviri" / "Yardım ve ajanlar") kaldırıldı, QuickPopover Ayarları flex-shrink kırpılması ile tüm dillerde "İstekler" tablosundaki zaman damgası/model sütunu çakışması düzeltildi (PR #199, teşekkürler `@jakero`) ve 12 dilin tamamındaki eksik yerel arayüz çevirileri tamamlandı (PR #192, teşekkürler `@Assistest`)
+
 ### v2.19.0
 
 **Yeni Özellikler**

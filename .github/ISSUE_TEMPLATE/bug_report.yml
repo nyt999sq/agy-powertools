@@ -1,7 +1,7 @@
 name: 问题反馈 (Bug Report)
 description: 反馈插件功能异常、安装失败或 Antigravity 客户端升级后的适配问题
 title: "[Bug]: "
-labels: ["bug"]
+labels: ["bug", "status/needs-triage"]
 body:
   - type: dropdown
     id: os

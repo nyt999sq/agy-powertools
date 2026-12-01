@@ -229,6 +229,70 @@ Mọi thiết lập áp dụng trực tiếp trong **Powertools -> Cài đặt**
 <a id="lich-su-phien-ban"></a>
 ## Lịch sử phiên bản
 
+### v2.20.0-beta.3
+
+**Tính năng mới (Bản phát hành trước Beta)**
+- `composer` Tự động chèn tham chiếu tệp gốc khi dán tệp cục bộ lớn hơn 20 MB từ trình quản lý tệp của hệ điều hành, hỗ trợ dán nhiều tệp kích thước hỗn hợp và giữ nguyên bản nháp đích khi chuyển cuộc trò chuyện trong lúc tải tệp đính kèm, đồng thời loại trừ khung bình luận diff và hiển thị thông báo lỗi mất kết nối (chuyển thể và gia cố từ PR #211, cảm ơn @MayIHaveK)
+- `chat` Bổ sung hai công tắc mặc định tắt dưới mục Tăng cường hội thoại: `Tự động mở rộng khối suy nghĩ` (giữ các khối suy nghĩ trong cuộc trò chuyện chính mở cả khi đang tạo và sau khi hoàn tất, vẫn tôn trọng thao tác thu gọn thủ công) và `Tự động thu gọn thẻ công cụ MCP đã hoàn tất` (thu gọn các thẻ công cụ MCP gốc đã hoàn thành mà không đụng tới thẻ đang chạy, đang chờ phê duyệt, gặp lỗi hoặc được mở rộng thủ công; #218, cảm ơn @soaringmz)
+- `sidebar` Bổ sung công tắc mặc định tắt `Hiển thị ngày tạo trong tiêu đề thanh bên` dưới mục Thanh bên & Bố cục, hiển thị tiền tố ngày `MM-DD` dạng số cố định độ rộng màu dịu cùng cỡ chữ trước tiêu đề, tự động ẩn tên dự án trùng lặp trên các dòng đã phân nhóm hoặc có phụ đề gốc và chỉ gắn tên dự án rút gọn cho các dòng chưa phân nhóm không có phụ đề gốc mà không sửa tiêu đề đã lưu (chuyển thể và tinh chỉnh từ PR #216, cảm ơn @xiaojinlucky)
+
+**Sửa lỗi**
+- Bao gồm toàn bộ bản sửa lỗi từ `v2.19.4` (cơ chế dự phòng xác minh trình kết xuất đang chạy kèm kiểm tra lại PID sau khi thăm dò khi `/health` hết thời gian chờ trên Windows PR #213, sửa lỗi cài đặt và bổ sung chẩn đoán kho thông tin xác thực trong chế độ PowerShell `ConstrainedLanguage` #210, cùng duy trì hoạt ảnh quả cầu tiến độ 3D khi hệ điều hành bật giảm chuyển động #215)
+
+### v2.20.0-beta.2
+
+**Tính năng mới (Bản phát hành trước Beta)**
+- `analytics` Gắn nhãn nguồn ứng dụng máy tính (`App`) và `agy` CLI (`CLI`) trên các sự kiện sử dụng cục bộ, bộ nhớ đệm, SSH và đồng bộ; tự động hiển thị bộ lọc nguồn cùng huy hiệu dòng khi có bản ghi CLI, đồng thời bổ sung công tắc `Gộp mức sử dụng Antigravity CLI` dưới mục Thống kê & tiến độ (mặc định bật, tự tính lại mốc kiểm tra hạn mức khi chuyển đổi; #208, cảm ơn @zxc1518343069)
+- `accounts` Bổ sung phương án dự phòng nhập mã ủy quyền OAuth thủ công trong hộp thoại Thêm tài khoản bằng chế độ mã ủy quyền của `authService` gốc, hỗ trợ dán trực tiếp mã hoặc URL callback và khôi phục trạng thái đăng nhập hiện hành khi hủy (#195, cảm ơn @xinjiajuan)
+- `beta-ai` Bổ sung tính năng Nâng cấp câu lệnh trong ô nhập liệu dạng chọn tham gia (`Alt+Shift+E`, mặc định tắt) dưới mục Nâng cao (Beta) sử dụng các nhà cung cấp tùy chỉnh sẵn có kèm khôi phục bản nháp một chạm; gia cố bằng che thông tin nhạy cảm trước khi cắt ngắn trên mọi trường, công tắc lịch sử lượt hội thoại gần đây độc lập tắt mặc định, kiểm tra `.env*` không phân biệt hoa thường cùng liên kết tượng trưng có giới hạn và xử lý SSH fail-closed (chuyển thể và gia cố từ PR #196, cảm ơn @nyt999sq)
+- `office-preview` Bổ sung tính năng Xem trước tài liệu Office (Beta) dạng chọn tham gia (mặc định tắt) dưới mục Tăng cường hội thoại để xem ngoại tuyến `.xlsx`, `.csv`, `.tsv` và `.docx` ngay trong thẻ tệp gốc và Sidecar (tìm kiếm trang tính, phân trang, mục lục, thu phóng và đính kèm đoạn trích); gia cố bằng làm sạch theo danh sách trắng trên tài liệu trơ ngoài màn hình trước khi gắn vào DOM, giới hạn kép tiêu đề ZIP và số byte giải nén thực tế cùng kiểm tra thư mục gốc không gian làm việc từ phía host (chuyển thể và gia cố từ PR #164, cảm ơn @we1jia)
+
+**Sửa lỗi**
+- Bao gồm toàn bộ bản sửa lỗi từ `v2.19.3` (`sync --disable` & tuần tự hóa bản chụp #180, theo dõi hạn mức mô hình chưa có giá #182, và `waitMs: 0`/`async: true` cùng bảo vệ khi lược bỏ `cwd` cho tác nhân phụ #183)
+
+### v2.19.4
+
+**Sửa lỗi**
+- `updates` Sửa lỗi hoàn tác nhầm khi cập nhật trong ứng dụng trên Windows nếu bước kiểm tra `/health` của sidecar ứng viên hết thời gian chờ: chuyển sang xác minh phiên bản trình kết xuất đang chạy, dấu vân tay gói và trạng thái sẵn sàng qua CDP loopback, đồng thời xác nhận cùng PID và danh tính của sidecar ứng viên vẫn hoạt động trước và sau khi kiểm tra (kế thừa từ PR #213 và bổ sung xác minh PID sau khi thăm dò, cảm ơn @xiaojinlucky)
+- `windows` Sửa lỗi `install.ps1` / `uninstall.ps1` thất bại trong chế độ PowerShell `ConstrainedLanguage` bằng cách dùng `$env:APPDATA` và `node --version`, đồng thời bổ sung nhật ký chẩn đoán đã ẩn thông tin nhạy cảm cùng thông báo giao diện rõ ràng trong `credential-vault` khi `Add-Type` bị chính sách ConstrainedLanguage chặn (#210, cảm ơn @Ceasers)
+- `progress` Giữ cho quả cầu tiến độ tác vụ 3D tiếp tục hoạt ảnh khi được bật ngay cả khi hệ điều hành đang bật chế độ giảm chuyển động (tương đồng với #174), đồng thời giữ nguyên cơ chế tự động tạm dừng khi cửa sổ mất tiêu điểm hoặc bị ẩn (#215, cảm ơn @Myoontyee)
+
+### v2.19.3
+
+**Sửa lỗi**
+- `sync` Sửa lỗi `scripts/sync.mjs` vẫn chạy đồng bộ ngay lập tức khi truyền `set-dir --disable` hoặc `add-ssh --disable`; tuần tự hóa việc xuất bản chụp cục bộ trong bộ điều phối đồng bộ và kiểm tra lại cờ bật cùng phiên bản cấu hình trước khi xuất bản (#180, cảm ơn @csszyft)
+- `quota` Ngừng loại bỏ các yêu cầu từ mô hình chưa có giá khỏi bộ đếm token, bộ đếm yêu cầu và mốc kiểm tra để các mô hình mới thêm không kích hoạt nhầm phát hiện chênh lệch từ xa; giữ ước tính token hoạt động trong khi tạm dừng ngoại suy USD cho đến khi có bảng giá (#182, cảm ơn @csszyft)
+- `subagent` Hỗ trợ `waitMs: 0` và `async: true` trong `external_worker_run` để khởi chạy tức thì không chặn và kiểm tra trạng thái khi điều phối MCP tuần tự, đồng thời ngăn việc lược bỏ `cwd` tự quay về thư mục cài đặt plugin (#183, cảm ơn @GavinYeow123)
+
+### v2.19.2
+
+**Tính năng mới**
+- `updates` Bổ sung kênh cập nhật kép "Ổn định (Stable)" / "Beta" trong **Cài đặt -> Giới thiệu** với so sánh phiên bản phát hành trước theo SemVer 2.0, cô lập bộ nhớ đệm theo từng kênh, không hạ phiên bản khi chuyển về Ổn định và huy hiệu Beta gọn nhẹ
+- `progress` Bổ sung công tắc phụ "Hiển thị quả cầu trạng thái 3D" (`progressOrb`) bên dưới mục "Tiến độ tác vụ" để tắt canvas quả cầu 3D và dừng gọn vòng lặp hoạt ảnh mà không gây xô lệch bố cục (#205, cảm ơn @lkw0831)
+
+**Sửa lỗi**
+- `updates` Tự động dự phòng sang proxy hệ thống của hệ điều hành (Windows/macOS/Linux) khi proxy không cần TUN của Powertools và các biến môi trường proxy đều chưa được thiết lập, đồng thời tự động chuyển sang kết nối trực tiếp nếu không thể truy cập proxy hệ thống (#203, cảm ơn @notsoabstract)
+- `sidebar` Sửa lỗi thẻ xem trước phản hồi khi di chuột trên thanh bên bị kẹt mở khi rời chuột trong vòng 150ms hoặc di chuyển qua phần tử không phải dòng hội thoại, bổ sung lớp kiểm tra ranh giới khi di chuyển con trỏ và cơ chế dọn dẹp thẻ mồ côi (#207, cảm ơn @Hibioru421)
+- `sidebar` Sửa lỗi tùy chọn "Ẩn vòng xoay 4 chấm mặc định" không ẩn được vòng xoay của nhóm theo dõi và vòng xoay trên các dòng tác vụ con/tác nhân phụ đang chạy (#202, cảm ơn @foreverchen9)
+- `host` Bổ sung dấu vân tay nội dung `bundleHash` cho cơ chế tiêm trực tiếp để các lần cài đặt ghi đè cùng phiên bản tự nạp lại giao diện ngay lập tức mà không cần khởi động lại
+
+### v2.19.1
+
+**Tính năng mới**
+- `custom-css` Bổ sung trình chỉnh sửa CSS tùy chỉnh (`custom.css`) dạng chọn tham gia (mặc định tắt), lưu bền vững, nạp lại tức thì và kèm trình trợ giúp prompt AI (#184 / PR #187, cảm ơn `@csszyft`)
+- `subagent` Bổ sung nút nổi "Trích dẫn" khi bôi đen văn bản kèm thẻ chip trích dẫn ở ô nhập tiếp theo, nhóm công cụ thu gọn gốc, bộ nhớ đệm chi tiết LRU 24 mục và nút xóa tác vụ đã hoàn thành (PR #185, cảm ơn `@csszyft`)
+- `subagent` Bổ sung luồng SSE qua API trực tiếp cho cả 4 giao thức với thời gian chờ/thử lại theo tín hiệu nhịp tim (heartbeat) và nén ngữ cảnh tự động dựa trên danh mục cửa sổ ngữ cảnh theo mô hình (PR #185, cảm ơn `@csszyft`)
+- `turn-meta` Hiển thị chi phí lượt `/compact` thủ công độc lập căn phải ngay dưới bong bóng người dùng và lọc bỏ các lần sinh trống, thất bại hoặc lỗi 429 để tránh làm lệch ước tính nén ngữ cảnh (PR #190, cảm ơn `@csszyft`)
+- `updates` Bản địa hóa ghi chú phát hành trong **Cài đặt -> Giới thiệu** trên toàn bộ 12 ngôn ngữ từ `docs/README_<LANG>.md` với cơ chế dự phòng song ngữ và tải trì hoãn không chặn giao diện (PR #198, cảm ơn `@nhattuan612`)
+
+**Sửa lỗi**
+- `update` Tách rời bước xác thực gói liên phiên bản (`crossVersion`), hiển thị trực tiếp lỗi cập nhật thay vì treo ở trạng thái "Đang tải xuống...", bổ sung `update-worker.log` cùng cơ chế báo lỗi nhanh khi worker dừng đột ngột và thêm nút đóng cho biểu ngữ đang tải cập nhật (#177, #193, #197 / PR #191, cảm ơn `@jakero`)
+- `subagent` Giới hạn chặt chẽ phần tổng quan tác nhân phụ Powertools bên phải và khung bên gắn cố định theo đúng hội thoại đang mở (tự động ẩn khi chuyển sang phiên trống kèm khôi phục theo từng hội thoại và nút chuyển nội tuyến "Hiện tại / Tất cả"), gia cố cơ chế gán phiên cha khi chạy song song, sửa lỗi cắt góc bong bóng người dùng và tràn ngang flex, đồng thời dùng biểu tượng SVG nội tuyến cho "Trích dẫn" và "Tìm kiếm web"
+- `subagent` Sửa lỗi phát hiện tệp shim `codex.exe` toàn cục của npm trên Windows kèm gợi ý ACL cho Store MSIX (#176 / PR #186, cảm ơn `@GavinYeow123`), gỡ bỏ giới hạn `maxTokens` cố định kèm lớp bảo vệ tránh suy nghĩ rỗng (PR #178, cảm ơn `@csszyft`), giữ nguyên `thoughtSignature` của Gemini và `functionCall.id` gốc với gắn thẻ `syntheticId` tường minh (#181 / PR #194, cảm ơn `@BigApple12138`), và cho phép điểm cuối `http://` trực tiếp cho nhà cung cấp AI tùy chỉnh (#201)
+- `ssh` & `translate` Khôi phục hàm xuất `reconnectSshWindow` bị thiếu trong `lib/native-client.js` (#170 / PR #171, cảm ơn `@qimengdunjia`), `useCache`/`kind: 'title'` trong `lib/translator.mjs` và đồng bộ cài đặt Sidecar (PR #175, cảm ơn `@everlst`)
+- `accounts` Gia cố bảo mật khởi chạy lại trên Windows (kiểm tra Junction/reparse-point, xác thực biên nhận, khóa loại trừ `runSwitchExclusive`, phân biệt mã lỗi Win32 `1168`) và giữ lại bản nháp chưa gửi trong ô nhập liệu qua các lần khởi chạy lại khi đổi tài khoản mà không dùng VBScript (#188 / PR #189, cảm ơn `@csszyft`)
+- `ui` & `i18n` Loại bỏ tiêu đề mục bị trùng trong Cài đặt Beta ("Dịch thuật" / "Hỗ trợ & Tác nhân"), sửa lỗi cắt xén do flex-shrink trong Cài đặt QuickPopover, sửa lỗi chồng lấn cột thời gian và mô hình trên bảng Request ở mọi ngôn ngữ (PR #199, cảm ơn `@jakero`) và bổ sung đầy đủ các bản dịch giao diện gốc còn thiếu trên cả 12 ngôn ngữ (PR #192, cảm ơn `@Assistest`)
+
 ### v2.19.0
 
 **Tính năng mới**

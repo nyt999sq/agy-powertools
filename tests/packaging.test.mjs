@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { collectPackage, sha256 } from '../lib/package.mjs';
+import { collectPackage, sha256, validatePackage } from '../lib/package.mjs';
 import { atomicJson, installationPaths, installPlugin, resolveWindowsSidecarNodeCommand } from '../lib/lifecycle.mjs';
 
 const FORBIDDEN_DOT_RE = /[\u00b7\u2022\u2027\u30fb]/;
@@ -29,6 +29,18 @@ function createSandbox(homeName = 'home') {
 test('Issue #138: repository sidecars/inspector/sidecar.json stays untouched with command "node"', () => {
   const repoSidecar = JSON.parse(readFileSync(join(repoRoot, 'sidecars', 'inspector', 'sidecar.json'), 'utf8'));
   assert.equal(repoSidecar.command, 'node');
+});
+
+test('collectPackage includes non-VBS Windows relaunch/launcher runtime files, custom-css-themes module, and zero .vbs scripts', () => {
+  const paths = new Set(bundle.files.map(f => f.path));
+  assert.equal(paths.has('lib/custom-css-themes.mjs'), true);
+  assert.equal(paths.has('lib/relaunch-worker.mjs'), true);
+  assert.equal(paths.has('scripts/relaunch-worker.mjs'), true);
+  assert.equal(paths.has('scripts/relaunch-antigravity.cmd'), true);
+  assert.equal(paths.has('scripts/launch-windows.mjs'), true);
+  assert.equal(paths.has('scripts/relaunch-antigravity.vbs'), false);
+  assert.equal([...paths].some(p => p.toLowerCase().endsWith('.vbs')), false);
+  assert.equal(existsSync(join(repoRoot, 'scripts', 'relaunch-antigravity.vbs')), false);
 });
 
 test('Issue #138: resolveWindowsSidecarNodeCommand is a no-op on non-win32 and on healthy ASCII Windows users', () => {
@@ -331,5 +343,35 @@ test('Issue #138: scripts/install.mjs end-to-end CLI installs cleanly into a san
     }
   } finally {
     s.clean();
+  }
+});
+
+test('PR #196 package manifest includes lib/prompt-enhancer.mjs and validatePackage enforces it as required', () => {
+  const paths = new Set(bundle.files.map(f => f.path));
+  assert.equal(paths.has('lib/prompt-enhancer.mjs'), true);
+  assert.equal(paths.has('lib/native-beta-ai.js'), true);
+
+  const withoutEnhancer = {
+    ...bundle,
+    files: bundle.files.filter(f => f.path !== 'lib/prompt-enhancer.mjs')
+  };
+  assert.throws(() => validatePackage(withoutEnhancer), /lib\/prompt-enhancer\.mjs/);
+});
+
+test('PR #164 package manifest includes all 4 Office Preview modules and validatePackage enforces each as required', () => {
+  const paths = new Set(bundle.files.map(f => f.path));
+  const officeRequired = [
+    'lib/office-preview.mjs',
+    'lib/office-preview-vendor.js',
+    'lib/native-office-preview.js',
+    'lib/sidecar-office-ui.mjs'
+  ];
+  for (const requiredPath of officeRequired) {
+    assert.equal(paths.has(requiredPath), true, `missing ${requiredPath} in bundle`);
+    const missingOne = {
+      ...bundle,
+      files: bundle.files.filter(f => f.path !== requiredPath)
+    };
+    assert.throws(() => validatePackage(missingOne), new RegExp(requiredPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   }
 });

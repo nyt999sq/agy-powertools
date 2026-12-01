@@ -196,21 +196,38 @@ test('usageDashboard merges Desktop and Antigravity CLI SQLite conversations, up
     assert.deepEqual(resolveUsageDataDirs(isolatedDir,{env:{}}),[isolatedDir]);
     assert.deepEqual(resolveUsageDataDirs(isolatedDir,{env:{ANTIGRAVITY_CLI_DATA_DIR:cliDir}}),[isolatedDir,cliDir]);
     assert.deepEqual(resolveUsageDataDirs(appDir,{env:{ANTIGRAVITY_CLI_DATA_DIR:''}}),[appDir]);
+    assert.deepEqual(resolveUsageDataDirs(appDir,{env:{},includeCli:false,extraDirs:[cliDir,isolatedDir]}),[appDir,isolatedDir]);
 
     const daySec=Math.floor(new Date().setHours(10, 0, 0, 0)/1000);
-    seedDb(appDir,'app-conv-1',{requestId:'req-app-1',model:'Gemini 4 Carbon (High)',inTok:1000,cacheTok:4000,outTok:200,sec:daySec});
-    seedDb(cliDir,'cli-conv-1',{requestId:'req-cli-1',model:'Gemini 4 Neon (XHigh)',inTok:2000,cacheTok:8000,outTok:500,sec:daySec+60,retryError:'429 transient'});
+    seedDb(appDir,'shared-conv-1',{requestId:'req-app-1',model:'Gemini 4 Carbon (High)',inTok:1000,cacheTok:4000,outTok:200,sec:daySec});
+    seedDb(cliDir,'shared-conv-1',{requestId:'req-cli-1',model:'Gemini 4 Neon (XHigh)',inTok:2000,cacheTok:8000,outTok:500,sec:daySec+60,retryError:'429 transient'});
 
     const merged=usageDashboard(appDir,{force:true,env:{}});
     assert.equal(merged.totalRequests,2);
     assert.deepEqual(merged.requests.map(r=>r.id),['req-cli-1','req-app-1']);
-    assert.equal(merged.requests[0].conversationId,'cli-conv-1');
-    assert.equal(merged.requests[1].conversationId,'app-conv-1');
+    assert.deepEqual(merged.requests.map(r=>r.conversationId),['shared-conv-1','shared-conv-1']);
+    assert.deepEqual(merged.requests.map(r=>r.source),['cli','app']);
     assert.equal(merged.days.length,1);
     assert.equal(merged.days[0].requests,2);
     assert.equal(merged.days[0].tokens,1000+4000+200+2000+8000+500);
     assert.equal(merged.totalErrors,1);
     assert.equal(merged.errors[0].error,'429 transient');
+    assert.equal(merged.errors[0].source,'cli');
+
+    const cliPluginDir = join(cliDir, 'plugin_data', 'agy-powertools');
+    const cliCachePath = join(cliPluginDir, 'db-events-cache.json');
+    const legacyCache = JSON.parse(readFileSync(cliCachePath, 'utf8'));
+    delete legacyCache.files['shared-conv-1.db'].events[0].source;
+    writeFileSync(cliCachePath, JSON.stringify(legacyCache));
+    assert.equal(usageDashboard(isolatedDir, { env: {} }).totalRequests, 0);
+    assert.deepEqual(usageDashboard(appDir, { env: {} }).requests, merged.requests);
+    assert.equal(JSON.parse(readFileSync(cliCachePath, 'utf8')).files['shared-conv-1.db'].events[0].source, 'cli');
+
+    // Identical directory lists with different classifications must rebuild the dashboard.
+    const extra = usageDashboard(appDir, { env: {}, cliDataDir: '', extraDirs: [cliDir] });
+    assert.deepEqual(extra.requests.map(r => r.source), ['app', 'app']);
+    const explicitCli = usageDashboard(appDir, { cliDataDir: cliDir, env: { ANTIGRAVITY_CLI_DATA_DIR: '' }, extraDirs: [cliDir] });
+    assert.deepEqual(explicitCli.requests.map(r => r.source), ['cli', 'app']);
 
     // Incremental addition of a second CLI conversation with duplicate + new request IDs
     seedDb(cliDir,'cli-conv-2',{requestId:'req-cli-2',model:'Gemini 4 Argon (High)',inTok:500,cacheTok:0,outTok:100,sec:daySec+120,error:'stream aborted'});
@@ -218,27 +235,34 @@ test('usageDashboard merges Desktop and Antigravity CLI SQLite conversations, up
     const updated=usageDashboard(appDir,{force:true,env:{}});
     assert.equal(updated.totalRequests,3);
     assert.deepEqual(updated.requests.map(r=>r.id),['req-cli-2','req-cli-1','req-app-1']);
+    assert.deepEqual(updated.requests.map(r=>r.source),['cli','cli','app']);
     assert.equal(updated.totalErrors,2);
 
-    rmSync(join(cliDir, 'conversations', 'cli-conv-1.db'));
+    rmSync(join(cliDir, 'conversations', 'shared-conv-1.db'));
     rmSync(join(cliDir, 'conversations', 'cli-conv-2.db'));
-    assert.equal(usageDashboard(isolatedDir, { env: {} }).totalRequests, 0);
-    assert.equal(usageDashboard(appDir, { includeCli: false }).totalRequests, 1);
+    const cliArchivePath = join(cliPluginDir, 'usage-history-cache.json');
+    const legacyArchive = JSON.parse(readFileSync(cliArchivePath, 'utf8'));
+    for (const row of legacyArchive) delete row.source;
+    writeFileSync(cliArchivePath, JSON.stringify(legacyArchive));
+    const disabled = usageDashboard(appDir, { includeCli: false, env: {} });
+    assert.deepEqual(disabled.requests.map(r => [r.id, r.source]), [['req-app-1', 'app']]);
+    assert.equal(disabled.totalErrors, 0);
     const restored = usageDashboard(appDir, { force: true, env: {} });
     assert.deepEqual(restored.requests, updated.requests);
     assert.deepEqual(restored.errors, updated.errors);
-    seedDb(cliDir, 'cli-conv-1', { requestId:'replacement', model:'Gemini', inTok:1, cacheTok:0, outTok:1, sec:daySec });
-    const replacementFile = join(cliDir, 'conversations', 'cli-conv-1.db');
+    assert.ok(JSON.parse(readFileSync(cliArchivePath, 'utf8')).every(row => row.source === 'cli'));
+    seedDb(cliDir, 'shared-conv-1', { requestId:'replacement', model:'Gemini', inTok:1, cacheTok:0, outTok:1, sec:daySec });
+    const replacementFile = join(cliDir, 'conversations', 'shared-conv-1.db');
     utimesSync(replacementFile, daySec, daySec);
     usageDashboard(appDir, { force:true, env:{} });
-    seedDb(cliDir, 'cli-conv-1', { requestId:'replacement', model:'Gemini', inTok:2, cacheTok:0, outTok:1, sec:daySec });
+    seedDb(cliDir, 'shared-conv-1', { requestId:'replacement', model:'Gemini', inTok:2, cacheTok:0, outTok:1, sec:daySec });
     utimesSync(replacementFile, daySec, daySec);
     const replaced = usageDashboard(appDir, { force:true, env:{} });
     assert.equal(replaced.requests.find(r => r.id === 'replacement').inputTokens, 2);
     assert.equal(replaced.totalRequests, 3);
     assert.equal(replaced.requests.some(r => r.id === 'req-cli-1'), false);
     assert.equal(replaced.totalErrors, 1);
-    rmSync(join(cliDir, 'conversations', 'cli-conv-1.db'));
+    rmSync(replacementFile);
     assert.deepEqual(usageDashboard(appDir, { force:true, env:{} }).requests, replaced.requests);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
@@ -363,7 +387,7 @@ test('usage archive expires old rows and retains the newest 20000 records per pr
     const saved = JSON.parse(readFileSync(path));
     assert.equal(saved.length, 20000);
     writeFileSync(path, JSON.stringify([records[0], records.at(-1)]));
-    assert.deepEqual(usageDashboard(profile, { includeCli: false, force: true }).requests, [records[0]]);
+    assert.deepEqual(usageDashboard(profile, { includeCli: false, force: true }).requests, [{ ...records[0], source: 'app' }]);
   } finally { rmSync(profile, { recursive: true, force: true }); }
 });
 
@@ -558,6 +582,7 @@ test('usageDashboard hydrates from valid db-events-cache across cold key switche
     const hydrated = usageDashboard(profileA, { includeCli: false, maxAgeMs: 0 });
     assert.equal(hydrated.requests.length, 1);
     assert.equal(hydrated.requests[0].id, 'from-disk-cache');
+    assert.equal(hydrated.requests[0].source, 'app');
 
     // Corrupt JSON must fall back cleanly to reading SQLite
     usageDashboard(profileB, { includeCli: false });
@@ -754,10 +779,11 @@ test('native-host dashboard and quota.observe avoid forced full DB rescans by de
     const refreshClick = await rpc('dashboard', { force: true });
     assert.equal(refreshClick.requests[0].inputTokens, 100_000);
 
-    const obsReply = await rpc('quota.observe', {
+    const quotaPayload = {
       groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.99, resetTimeMs }] }],
       accountKey: 'user@example.com'
-    });
+    };
+    const obsReply = await rpc('quota.observe', quotaPayload);
     assert.equal(obsReply.skipped, undefined);
     assert.equal(obsReply.estimates[0].observedRequests, 1);
     const savedSamples = JSON.parse(readFileSync(join(dataDir, 'quota-samples.json'), 'utf8'));
@@ -768,6 +794,24 @@ test('native-host dashboard and quota.observe avoid forced full DB rescans by de
     utimesSync(db2, sec + 60, sec + 60);
     const afterNewFile = await rpc('dashboard', { force: true });
     assert.equal(afterNewFile.totalRequests, 2);
+
+    writeSyntheticConversationDb(join(root, 'antigravity-cli'), 'conv-cli', { requestId: 'host-cli-1', inTok: 4000, sec: sec + 120 });
+    assert.equal((await rpc('dashboard', { force: true })).requests.find(r => r.id === 'host-cli-1').source, 'cli');
+    assert.equal((await rpc('quota.observe', quotaPayload)).estimates[0].observedRequests, 3);
+
+    assert.equal((await rpc('settings.set', { settings: { includeCliUsage: false } })).includeCliUsage, false);
+    const desktopOnly = await rpc('dashboard');
+    assert.deepEqual(desktopOnly.requests.map(r => r.source), ['app', 'app']);
+    const desktopEstimate = (await rpc('quota.observe', quotaPayload)).estimates[0];
+    assert.equal(desktopEstimate.observedRequests, 2);
+    assert.equal(desktopEstimate.estimateTokens, null);
+    const desktopSample = JSON.parse(readFileSync(join(dataDir, 'quota-samples.json'), 'utf8'))[0];
+    assert.equal(desktopSample.includeCli, false);
+    assert.deepEqual(desktopSample.checkpoints.map(cp => cp.observedRequests), [2]);
+
+    await rpc('settings.reset');
+    assert.equal((await rpc('dashboard')).requests.filter(r => r.source === 'cli').length, 1);
+    assert.equal((await rpc('quota.observe', quotaPayload)).estimates[0].observedRequests, 3);
   } finally {
     await stop?.();
     globalThis.fetch = fetchBefore;
@@ -975,8 +1019,10 @@ test('CHECKPOINT (step_type=23) compaction classification, enum resolution, fork
       'user@example.com',
       { pricingMode: 'standard' }
     );
-    // 2 regular Gemini gens + 4 priced Gemini compactions (Hydrogen, Argon, Neon, Carbon) = 6 (Flash 3.5 & Claude excluded from Gemini priced pool)
-    assert.equal(obs.estimates[0].observedRequests, 6);
+    // The unpriced Flash checkpoint still counts toward the Gemini pool alongside the two generations and four Gemini compactions.
+    assert.equal(obs.estimates[0].observedRequests, 7);
+    assert.ok(obs.estimates[0].estimateTokens > 0);
+    assert.equal(obs.estimates[0].estimateUsd, null);
     assert.ok(obs.estimates[0].observedCostUsd > autoCost + zeroCost);
 
     // Cache anomaly guard: genuine compaction resets baseline; non-compaction checkpoint does NOT reset baseline

@@ -107,13 +107,13 @@
 
 - **12 UI languages**: Supports Simplified/Traditional Chinese, English, French, Japanese, Korean, German, Spanish, Russian, Vietnamese, Brazilian Portuguese, and Turkish across menus, dialogs, settings, and Swarm panels while leaving chat text and code blocks untouched; supports hot-reloading `custom-i18n.json`.
 - **Context, speed, and dual-ring quota**: Adds a context usage ring (category breakdown, step cache reuse, compaction count, and Orchestrator per-model bars), a speed dial (14-request throughput sparkline, TTFT, and estimated session cost), and an optional concentric `5h + Weekly` quota indicator next to the composer, with muted-gray and icon-only styles.
-- **Local usage dashboard and multi-device sync**: Adds a `Powertools` sidebar page (and optional titlebar quick popover) combining Desktop and `agy` CLI usage, with a 53-week heatmap, compaction accounting, short-interval cache drop flags, one-click error copy, USD/CNY live exchange rates, and optional shared-folder or SSH multi-device aggregation (never syncing chat bodies).
+- **Local usage dashboard and multi-device sync**: Adds a `Powertools` sidebar page (and optional titlebar quick popover) combining Desktop and `agy` CLI usage (with source filters and an independent merge toggle), with a 53-week heatmap, compaction accounting, short-interval cache drop flags, one-click error copy, USD/CNY live exchange rates, and optional shared-folder or SSH multi-device aggregation (never syncing chat bodies).
 - **Compact layout, stage updates, and full-text search**: Tightens line height and spacing while keeping your client font size; reports short progress updates during multi-step tool runs and folds them into the top duration header when finished; extends the native search picker to match message bodies, code blocks, and commands.
-- **Session branching, inline editing, and input helpers**: Fork a new chat from any reply or menu with full history preserved (including subagent sessions); edit sent messages in place via the native composer; supports auto-attaching long pasted text as `.txt` (off by default), converting >20 MB drops to native file mentions, folder-drop project creation, and a dynamic file context menu with **Open with >** (`#L:C` jump).
+- **Session branching, inline editing, and input helpers**: Fork a new chat from any reply or menu with full history preserved (including subagent sessions); edit sent messages in place via the native composer; supports auto-attaching long pasted text as `.txt` (off by default), offline Office preview for `.xlsx`, `.csv`, `.tsv`, and `.docx` (off by default), converting dropped or pasted local files over 20 MB to native file mentions, folder-drop project creation, and a dynamic file context menu with **Open with >** (`#L:C` jump).
 - **Overview progress and taskbar unread badges**: Parses native step checklists in Overview with a 3D particle orb, 20-dot progress bar, collapsible quotas, narrow-window pinning, and single-line subagent stats; shows `(N)` unread counts in the window title when background chats finish.
-- **Multi-account switching and no-TUN proxy (off by default)**: Isolates multiple Google accounts locally via Windows Credential Manager, macOS Keychain, or Linux Secret Service (with optional auto-switch on depletion); routes only Antigravity through HTTP/SOCKS5 with one-click proxy auto-detection, connectivity testing, and Force HTTP/1.1.
+- **Multi-account switching and no-TUN proxy (off by default)**: Isolates multiple Google accounts locally via Windows Credential Manager, macOS Keychain, or Linux Secret Service (with optional auto-switch on depletion and manual OAuth code fallback); routes only Antigravity through HTTP/SOCKS5 with one-click proxy auto-detection, connectivity testing, and Force HTTP/1.1.
 - **SSH remote and WSL2 support**: Reads remote session and dashboard telemetry in desktop `SSH` windows over local OpenSSH without installing anything on the server; handles Windows + WSL2 cross-system CDP bridging (NAT and Mirrored), credential isolation, and relaunches.
-- **Experimental AI features (off by default)**: Includes **Subagents (Powertools)** (delegate local repository tasks via official MCP to local OpenAI Codex or custom provider models with a docked side pane, full-screen workspace, context ring, speed telemetry, and provider-native web search), Thinking translation (built-in login-free translation or custom AI streaming, bilingual view, optional step summary translation), composer `Tab` intent prediction, and multi-protocol custom providers (OpenAI, OpenAI Responses, Anthropic, Gemini).
+- **Experimental AI features (off by default)**: Includes **Subagents (Powertools)** (delegate local repository tasks via official MCP to local OpenAI Codex or custom provider models with per-conversation scoping, selection Quote chips, native collapsible tool groups, 4-protocol SSE streaming, automatic context compaction, docked side pane, full-screen workspace, and provider-native web search), Thinking translation (built-in login-free translation or custom AI streaming, bilingual view, optional step summary translation), auto-translate new conversation titles, composer `Tab` intent prediction, composer prompt enhancer (`Alt+Shift+E` in-place draft rewrite with one-click restore), and multi-protocol custom providers (OpenAI, OpenAI Responses, Anthropic, Gemini over `http://` or `https://`).
 
 ---
 
@@ -162,6 +162,15 @@ Reinstalling keeps your saved settings and does not force-close Antigravity. Res
 
 ### Updates and uninstall
 
+> [!IMPORTANT]
+> **Upgrading from v2.17.3 or earlier**: Because `v2.18.0+` introduced a top-level `mcp_config.json`, older local updaters reject in-app hot updates. Copy and send the prompt below to your Agent for a one-time overwrite upgrade (keeps all settings, accounts, and chat history; see [#193](https://github.com/WhiteBr1ck/agy-powertools/issues/193)). Cross-version validation and banner dismissal are permanently fixed in `v2.19.1+`:
+>
+> ```text
+> Please overwrite-upgrade Agy Powertools to the latest version from https://github.com/WhiteBr1ck/agy-powertools . Read README_EN.md and docs/INSTALL_AGENT.md first, run the unified installer without force-closing Antigravity, preserve all existing settings, accounts, and chats, verify the installed version, and remind me to restart.
+> ```
+>
+> Prefer a manual upgrade? Run `install.ps1` / `install.sh` above to overwrite-install once.
+
 - **In-app updates**: Go to **Powertools -> Settings -> About -> Check for updates** and click **Install update**. Packages are SHA-256 verified and roll back automatically if startup fails.
 - **Uninstall**: Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1` (Windows) or `sh ./uninstall.sh` (macOS / Linux / WSL2). Append `--keep-settings` to keep your preferences. Native chat history, accounts, and other plugins are untouched.
 
@@ -183,6 +192,7 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 | Local font and weight | Client defaults | Search local fonts and set independent font weight (built-in terminal keeps client font) |
 | Compact layout | On | Tightens line height (`1.4`), block spacing, and tool rows while keeping client font size |
 | Tint user message bubbles | Off | Adds tint and border to user bubbles (Accent, 5 presets, custom color, `10%-100%` blend slider) |
+| Custom CSS | Off | Unified single-layer CSS theme manager with built-in Default, Warm paper, and Morandi mineral presets, per-theme `.css` files, hot reload, preset reset, and copyable Agent prompt |
 | Titlebar quick overview | Off | Adds a top-right titlebar trigger to open the full 6-tab popover over your current chat |
 
 ### Motion & Sidebar
@@ -192,6 +202,7 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 | Working composer border beam | Off | WebGL border beam while working with 6 palettes, `0.25x - 2.0x` speed slider, and live preview |
 | Composer quota halo | Off | Draws remaining quota around the composer card (selectable window and semantic/monochrome tone) |
 | Sidebar running border beam | Off | Bottom sweep, Inner pulse, or Outer pulse on active sidebar chats (amber on approval wait) |
+| Show creation date in sidebar titles | Off | Shows a muted tabular `MM-DD` date prefix before sidebar titles, appending the project name only on ungrouped rows without a native subtitle while keeping saved titles unchanged |
 | Sidebar running conversations group | Off | Pins active chats, subagents, and approval alerts at the top of the sidebar; hides when idle |
 | Conversations per project | `Default (6)` | Controls visible chats per project in the sidebar (`Default (6)`, `1-10`, or `Show all`) |
 | Taskbar unread badge | On | Shows `(N)` unread count in the window and taskbar title when background chats finish |
@@ -203,14 +214,18 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 | Setting | Default | Description |
 | --- | --- | --- |
 | Cost basis / Token unit / Currency | Standard / `K/M/B` / `USD` | Switch standard/promo rates, international/Chinese units, and USD/CNY with live exchange rates |
+| Merge Antigravity CLI usage | On | Merges desktop and `agy` CLI usage with `App` / `CLI` source filters, recalculating quota checkpoints on toggle |
 | Context ring / Speed & statistics | On | Context breakdown ring and speed dial (with throughput sparkline), supporting muted and icon-only modes |
 | Composer quota indicator | Off | Displays active model quota beside the context ring (`Auto`, `5h`, `Weekly`, or concentric `5h + Weekly`) |
-| Task progress / Show quota in Overview | On / Off | 3D particle orb, 20-dot bar, live step checklist, and collapsible quota section in Overview |
+| Task progress / Show quota in Overview | On / Off | 3D particle orb (individually toggleable), 20-dot bar, live step checklist, and collapsible quota section in Overview |
 | Subagent stats / Turn duration / Footer | On / On / Off | Per-subagent telemetry, turn duration headers (click for tools), and optional reply footer stats |
 | Stage updates / Parallel search & read | On / Off | Short progress updates folded on completion; optional guidance to batch file searches and reads |
+| Auto-expand thinking blocks | Off | Keeps main-chat thinking blocks expanded during and after generation while respecting manual collapse |
+| Auto-collapse finished MCP tool cards | Off | Collapses completed native MCP tool cards without folding running, waiting/approval, errored, or manually expanded cards |
 | Full-text search in native picker | On | Searches message bodies, code blocks, and terminal commands inside the native search modal |
 | Branching / Edit / File menu / SSH paste | On | Native fork, inline edit, dynamic Open With file menu (`#L:C`), and `ssh` command paste parsing |
 | Auto-attach long pasted text | Off | Converts plain-text pastes above threshold (`1K-8K` chars) into private `.txt` attachments |
+| Office preview (Beta) | Off | Offline `.xlsx`, `.csv`, `.tsv`, and `.docx` preview in native file tabs and Sidecar (search, pagination, sheets, outline, and excerpt attach) |
 | Drop folders onto sidebar | On | Drag local folders onto the sidebar to create or open projects (optional auto-pin) |
 
 ### Accounts & Proxy
@@ -228,16 +243,18 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 | Context target (Experimental) | `Default` | Choose `Default`, `256K`, `500K`, or `1M` (`Default` leaves native settings unchanged) |
 | Multi-device usage sync | Off | Aggregates usage across devices via shared folder or SSH (no chat bodies) with privacy-safe export |
 | Settings backup & reset | - | Export/import portable JSON settings (excluding proxy credentials and account secrets) or reset |
+| Update channel | `Stable` | Switch between Stable and Beta pre-release channels in About without downgrading when returning to Stable |
 
 ### Advanced (Beta)
 
 | Setting | Default | Description |
 | --- | --- | --- |
 | Thinking translation | Off | Translates thinking blocks via built-in free engine or custom AI model (translated-only or bilingual, optional step summary translation) |
+| Auto-translate new conversation titles | Off | Translates auto-generated non-target-language titles of new conversations without touching history or user edits |
 | Composer intent prediction | Off | Shows inline `Tab` follow-up suggestions in idle empty composers (requires a custom AI model) |
-| Prompt enhancement | Off | Adds a one-click Enhance button (`Alt+Shift+E`) next to Send to rewrite your draft in place using project rules, workspace context, and optional user global rules, with one-click Restore (requires a custom AI model) |
-| Subagents (Powertools) | Off | Delegates local repository tasks via official MCP to local OpenAI Codex (dynamic models & per-model reasoning effort) or custom providers, with docked pane, native tab, and full-screen workspace |
-| Custom providers & model selection | - | Manage OpenAI, OpenAI Responses, Anthropic, and Gemini providers and assign models per task |
+| Composer prompt enhancer (Beta) | Off | `Alt+Shift+E` draft rewrite using existing custom providers with workspace rule context and one-click restore |
+| Subagents (Powertools) | Off | Delegates local repository tasks via official MCP to local OpenAI Codex or custom providers with per-session isolation, selection quote chips, collapsible tool groups, 4-protocol SSE streaming, and auto-compaction |
+| Custom providers & model selection | - | Manage OpenAI, OpenAI Responses, Anthropic, and Gemini providers (`http://` and `https://`) and assign models per task |
 
 ### Environment variables & paths
 
@@ -254,6 +271,80 @@ Every option applies live across the 6 categorized tabs in **Powertools -> Setti
 ---
 
 ## Changelog
+
+### v2.20.0-beta.3
+
+**Features (Beta Pre-release)**
+- `composer` Insert native file references when pasting local files over 20 MB from the OS file manager, supporting mixed-size multi-file pastes and preserving target drafts across chat switches while excluding diff comment boxes and surfacing disconnect failures (adapted and hardened from PR #211, thanks @MayIHaveK)
+- `chat` Add two default-off toggles under Conversation Enhancements: `Auto-expand thinking blocks` (keeps main-chat thinking blocks open during and after generation while respecting manual collapse) and `Auto-collapse finished MCP tool cards` (collapses completed native MCP tool cards without touching running, waiting/approval, errored, or manually expanded cards; #218, thanks @soaringmz)
+- `sidebar` Add a default-off `Show creation date in sidebar titles` toggle displaying a same-size muted tabular `MM-DD` date prefix, hiding duplicate project names on grouped or subtitled rows and appending clamped project names only on ungrouped rows without a native subtitle while leaving saved titles untouched (adapted and refined from PR #216, thanks @xiaojinlucky)
+
+**Bug Fixes**
+- Includes all fixes from `v2.19.4` (Windows update `/health` timeout live renderer fallback with post-probe PID verification PR #213, PowerShell `ConstrainedLanguage` installer and credential vault diagnostics #210, and 3D progress orb animation under OS reduced-motion #215)
+
+### v2.20.0-beta.2
+
+**Features (Beta Pre-release)**
+- `analytics` Attribute desktop (`App`) and `agy` CLI (`CLI`) sources across local, cached, SSH, and synced usage events; show source filters and row badges automatically when CLI records exist, and add a `Merge Antigravity CLI usage` toggle under Telemetry & progress (on by default, recalculating quota checkpoints on toggle; #208, thanks @zxc1518343069)
+- `accounts` Add a manual OAuth authorization code fallback inside the Add Account modal using native `authService` auth-code mode, supporting direct code or callback URL paste and restoring active auth state on cancel (#195, thanks @xinjiajuan)
+- `beta-ai` Add an opt-in Composer prompt enhancer (`Alt+Shift+E`, default off) under Advanced (Beta) using existing custom providers with one-click draft restore, hardened with pre-trim secret redaction across all fields, an independent opt-in recent-turn history toggle, case-insensitive `.env*` / bounded symlink checks, and fail-closed SSH handling (adapted and hardened from PR #196, thanks @nyt999sq)
+- `office-preview` Add an opt-in Office preview (Beta) (default off) under Conversation Enhancements for offline `.xlsx`, `.csv`, `.tsv`, and `.docx` viewing in native file tabs and Sidecar (sheet search, pagination, outline, zoom, and excerpt attach), hardened with inert offscreen allowlist sanitization before DOM mount, ZIP dual-header and actual inflated-byte limits, and host-owned workspace root enforcement (adapted and hardened from PR #164, thanks @we1jia)
+
+**Bug Fixes**
+- Includes all fixes from `v2.19.3` (`sync --disable` & snapshot serialization #180, unpriced quota tracking #182, and subagent `waitMs: 0`/`async: true` & omitted `cwd` guard #183)
+
+### v2.20.0-beta.1
+
+**Features (Beta Pre-release)**
+- `custom-css` Introduce a unified single-layer Custom CSS Theme Manager with built-in `Default`, `Warm paper`, and `Morandi mineral` presets (inspired by PR #204, thanks @ningyanhui), custom theme create/delete (`+ New` / `Delete`), isolated per-theme `.css` files with automatic legacy `custom.css` migration, one-click `Reset preset`, and `Copy Agent prompt` for AI-assisted styling without proprietary font overrides or DOM conflicts
+- `i18n` Complete 12-language localization and Traditional Chinese parity for the single-layer Custom CSS theme controls
+
+### v2.19.4
+
+**Bug Fixes**
+- `updates` Fix false rollbacks on Windows in-app updates when the candidate sidecar `/health` check times out: fall back to verifying the live renderer version, bundle fingerprint, and healthy state over loopback CDP while confirming the same candidate sidecar PID and identity remain alive before and after verification (adapted from PR #213 with post-probe PID verification, thanks @xiaojinlucky)
+- `windows` Fix `install.ps1` / `uninstall.ps1` failing under PowerShell `ConstrainedLanguage` mode by using `$env:APPDATA` and `node --version`, and add redacted diagnostics plus actionable UI notices in `credential-vault` when `Add-Type` is blocked by ConstrainedLanguage policy (#210, thanks @Ceasers)
+- `progress` Keep the 3D task progress orb animating when enabled even if OS reduced-motion is active (matching #174), while preserving automatic pause on window blur or hide (#215, thanks @Myoontyee)
+
+### v2.19.3
+
+**Bug Fixes**
+- `sync` Fix `scripts/sync.mjs` running an immediate sync when `set-dir --disable` or `add-ssh --disable` is passed; serialize local snapshot exports in the sync coordinator and re-check the enabled flag and config version before publishing (#180, thanks @csszyft)
+- `quota` Stop dropping unpriced model requests from token counts, request counts, and checkpoints so newly added models do not trigger false remote-gap detection; keep token estimates active while pausing USD extrapolation until pricing is available (#182, thanks @csszyft)
+- `subagent` Support `waitMs: 0` and `async: true` in `external_worker_run` for immediate non-blocking launch and status checks under serial MCP dispatch, and prevent omitted `cwd` from falling back to the plugin install directory (#183, thanks @GavinYeow123)
+
+### v2.19.2
+
+**Features**
+- `updates` Add Stable / Beta dual update channels in Settings -> About with full SemVer 2.0 pre-release comparison, per-channel update cache isolation, non-downgrading switch back to Stable, and compact Beta badges in About and floating update banners
+- `progress` Add a `Show 3D status orb` (`progressOrb`) sub-toggle under Task Progress to unmount the 3D particle orb canvas and stop its animation loop cleanly without layout shifts (#205, thanks @lkw0831)
+
+**Bug Fixes**
+- `updates` Automatically fall back to the OS system proxy (Windows/macOS/Linux) for update checks and downloads when Powertools No-TUN proxy and env proxies are unset, falling back to direct connections if the system proxy is unreachable (#203, thanks @notsoabstract)
+- `sidebar` Fix sidebar hover reply preview cards getting stuck open when leaving within 150ms or across non-row targets, adding pointer-move bounds guards and orphan cleanup (#207, thanks @Hibioru421)
+- `sidebar` Fix `Hide native 4-dot spinner` failing to hide the monitoring group spinner and active subtask/subagent row spinners (#202, thanks @foreverchen9)
+- `host` Add `bundleHash` content fingerprinting to live injection so same-version overwrite installs hot-reload the UI immediately without restarting
+
+### v2.19.1
+
+**Features**
+- `custom-css` Add an opt-in (off by default) persistent hot-reloaded Custom CSS editor (`custom.css`) under General settings with inline recovery tip and AI prompt helper (#184 / PR #187, thanks `@csszyft`)
+- `subagent` Add a floating selection Quote pill and follow-up composer quote chips, native collapsible tool groups, a 24-item LRU detail cache, and clear-completed controls in Subagent Workspace (PR #185, thanks `@csszyft`)
+- `subagent` Upgrade Direct-API subagents to 4-protocol SSE streaming with heartbeat timeouts and transient retries, plus a model context window catalog and automatic context compaction (PR #185, thanks `@csszyft`)
+- `turn-meta` Display standalone manual `/compact` turn cost right-aligned under the user bubble and filter empty/failed/429 generations from skewing compaction estimates (PR #190, thanks `@csszyft`)
+- `updates` Localize release notes in Settings -> About across all 12 languages from `docs/README_<LANG>.md` with bilingual fallback and non-blocking lazy loading (PR #198, thanks `@nhattuan612`)
+
+**Bug Fixes**
+- `update` Decouple cross-version package validation (`crossVersion`), surface update errors instead of hanging on "Downloading...", add `update-worker.log` and dead-worker fast-fail, and add a close button to the downloading banner (#177 / #193 / #197 / PR #191, thanks `@jakero`)
+- `subagent` Strictly scope right-hand Powertools subagents and docked pane per active conversation (auto-hiding on empty sessions with per-chat restore and Current/All toggle), harden concurrent parent attribution, fix user bubble corner clipping and flex horizontal overflow, and render inline SVG Quote and Web Search icons
+- `subagent` Fix Windows npm global `codex.exe` shim detection with Store MSIX ACL hints (#176 / PR #186, thanks `@GavinYeow123`), remove hardcoded `maxTokens` caps with empty-reasoning guards (PR #178, thanks `@csszyft`), preserve Gemini `thoughtSignature` and native `functionCall.id` with explicit `syntheticId` tagging (#181 / PR #194, thanks `@BigApple12138`), and allow direct `http://` custom provider endpoints (#201)
+- `ssh` / `translate` Restore missing `reconnectSshWindow` export (#170 / PR #171, thanks `@qimengdunjia`), translator `useCache`/`kind: 'title'` options, and sidecar settings sync plus `paths.home` propagation (PR #175, thanks `@everlst`)
+- `accounts` Harden Windows account-switch relaunches (Junction/reparse-point blocking, receipt validation, `runSwitchExclusive` mutex, Win32 `1168` error handling) and preserve unsent composer drafts across relaunches without VBScript (#188 / PR #189, thanks `@csszyft`)
+- `ui` / `i18n` Prevent Requests table timestamp and model column overlap across locales (PR #199, thanks `@jakero`), complete missing native UI translations across all 12 languages (PR #192, thanks `@Assistest`), and prevent QuickPopover Settings cards from flex-shrink clipping
+
+**Improvements**
+- `settings` Group Beta Settings toggles under Translation and Assistance & agents to remove redundant outer section headings
+- `updates` Keep background `update.autoCheck` non-blocking, prevent stale-closure clobbering across language switches, and add TTL negative caching plus in-flight deduplication for localized release notes
 
 ### v2.19.0
 

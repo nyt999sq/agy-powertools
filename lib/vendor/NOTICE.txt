@@ -8,5 +8,11 @@ popover/menu controls. Rebuild with npm ci && npm run build:calendar.
 
 The rest of HextaUI and its theme are not bundled.
 
+Office document preview bundles docx-preview (Apache-2.0) and JSZip (MIT)
+into lib/office-preview-vendor.js. See DOCX-PREVIEW-LICENSE.txt and
+JSZIP-LICENSE.txt. The JSZip browser distribution includes pako (MIT), with
+zlib-derived code under the zlib license. See PAKO-LICENSE.txt. Rebuild with
+npm ci && npm run build:office.
+
 Additional community localization attributions (MIT License):
 Brazilian Portuguese dictionary portions: Copyright (c) 2026 qqxpee.

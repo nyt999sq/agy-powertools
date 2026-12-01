@@ -2,9 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import https from 'node:https';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { checkForUpdates, createUpdateFetcher } from '../lib/updates.mjs';
 import {
   COMMON_PROXY_PORTS,
   DEFAULT_VERIFY_URL,
@@ -25,6 +29,8 @@ function listenTcp(onConnection) {
     const sockets = new Set();
     const server = net.createServer(socket => {
       sockets.add(socket);
+      // Intentional protocol probes can reset a mock server connection on Windows.
+      socket.on('error', err => { if (!['ECONNRESET', 'EPIPE'].includes(err.code)) throw err; });
       socket.once('close', () => sockets.delete(socket));
       onConnection(socket);
     });
@@ -116,6 +122,98 @@ test('COMMON_PROXY_PORTS covers curated safe ports and excludes dev-server colli
   assert.equal(COMMON_PROXY_PORTS.includes(8080), false);
   assert.equal(COMMON_PROXY_PORTS.includes(8888), false);
   assert.equal(DEFAULT_VERIFY_URL, 'https://daily-cloudcode-pa.googleapis.com/');
+});
+
+test('updates tunnel release metadata and localized notes through Windows and macOS system proxies', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-system-update-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const api = createSelfSignedCert('api.github.com');
+  const raw = createSelfSignedCert('raw.githubusercontent.com');
+  const targets = {
+    'api.github.com': https.createServer(api, (_req, res) => res.end('{"tag_name":"v2.0.0"}')),
+    'raw.githubusercontent.com': https.createServer(raw, (_req, res) => res.end('### v2.0.0\nNotes FR'))
+  };
+  const routes = [];
+  const proxy = await listenTcp(socket => socket.once('data', data => {
+    const host = data.toString().match(/^CONNECT ([\w.]+):443 /)?.[1];
+    routes.push(host);
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    targets[host].emit('connection', socket);
+  }));
+  t.after(proxy.close);
+  for (const platform of ['win32', 'darwin']) {
+    routes.length = 0;
+    const stdout = platform === 'win32'
+      ? `    ProxyEnable REG_DWORD 0x1\r\n    ProxyServer REG_SZ 127.0.0.1:${proxy.port}\r\n`
+      : `HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : ${proxy.port}\n`;
+    const fetcher = createUpdateFetcher({
+      home, env: {}, tlsOptions: { ca: [api.cert, raw.cert] },
+      readSystemProxies: () => readSystemProxyCandidates({ platform, execFile: async () => stdout }),
+      fallback: () => assert.fail('unexpected direct request')
+    });
+    const result = await checkForUpdates({
+      currentVersion: '1.0.0', project: { githubUrl: 'https://github.com/test/project' }, language: 'fr', fetcher
+    });
+    assert.equal(result.status, 'available');
+    assert.equal(result.localizedNotes.fr, 'Notes FR');
+    assert.deepEqual(routes, Object.keys(targets));
+  }
+});
+
+test('updates prefer enabled settings then environment and retry direct when the system proxy stalls', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-update-priority-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const calls = [];
+  async function rejectingProxy(label) {
+    const server = await listenTcp(socket => socket.once('data', () => {
+      calls.push(label);
+      socket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+    }));
+    t.after(server.close);
+    return `http://127.0.0.1:${server.port}`;
+  }
+  const savedProxy = await rejectingProxy('saved');
+  const env = { HTTPS_PROXY: await rejectingProxy('env') };
+  const staleProxy = await listenTcp(socket => socket.once('data', () => calls.push('stalled')));
+  t.after(staleProxy.close);
+  const data = join(home, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+  mkdirSync(data, { recursive: true });
+  const save = proxyEnabled => writeFileSync(join(data, 'settings.json'), JSON.stringify({ proxyEnabled, proxyUrl: savedProxy }));
+  const fetcher = createUpdateFetcher({
+    home, env,
+    readSystemProxies: async () => {
+      calls.push('system lookup');
+      return [{ url: `http://127.0.0.1:${staleProxy.port}` }];
+    },
+    fallback: async (_url, options) => {
+      options.signal.throwIfAborted();
+      calls.push('direct');
+      return new Response('ok');
+    }
+  });
+  const request = async () => {
+    const res = await fetcher('https://api.github.com/', { signal: AbortSignal.timeout(1000), timeoutMs: 1000 });
+    assert.equal(await res.text(), 'ok');
+    return calls.splice(0);
+  };
+  save(true);
+  assert.deepEqual(await request(), ['saved', 'direct']);
+  save(false);
+  assert.deepEqual(await request(), ['env', 'direct']);
+  delete env.HTTPS_PROXY;
+  assert.deepEqual(await request(), ['system lookup', 'stalled', 'direct']);
+  env.NO_PROXY = 'api.github.com';
+  assert.deepEqual(await request(), ['direct']);
+
+  const pending = createUpdateFetcher({
+    home, env: {}, readSystemProxies: () => new Promise(() => {}),
+    fallback: async (_url, { signal }) => { signal.throwIfAborted(); return 'direct'; }
+  });
+  assert.equal(await pending('https://api.github.com/', { signal: AbortSignal.timeout(1000), timeoutMs: 50 }), 'direct');
+  const controller = new AbortController();
+  const cancelled = pending('https://api.github.com/', { signal: controller.signal });
+  controller.abort(new Error('cancelled update'));
+  await assert.rejects(cancelled, /cancelled update/);
 });
 
 test('parseWindowsRegProxy requires ProxyEnable 0x1, parses single and scheme-mapped formats, strips secrets, and ignores ProxyOverride', () => {

@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
+import { createAccountsStore } from '../lib/accounts.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1059,4 +1060,219 @@ test('large SSH envelopes round-trip through Windows DPAPI, WSL and Linux with s
   assert.equal(li.email, 'remotea@example.com');
   assert.equal(li.hash, lw.hash);
   assert.equal(linuxVault.readTargetEnvelope(linuxTarget, { expectedEmail: 'remotea@example.com' }).envelope, envelope);
+});
+
+test('Win32 inspection distinguishes a missing slot from a failed CredReadW without exposing credential data', () => {
+  let status = 1;
+  let stdout = '{"ok":false,"error":"read failed: 1312"}';
+  const vault = createCredentialVault({ platform: 'win32', wsl: false, runSpawn(_command, args, opts) {
+    assert.match(args.at(-1), /GetLastWin32Error/);
+    assert.match(args.at(-1), /\$err -eq 1168/);
+    assert.equal(opts.env.AGY_CRED_OP, 'inspect');
+    return { status, stdout };
+  } });
+  assert.deepEqual(vault.inspectSaved('acct-b'), { exists: false, hash: '', unavailable: true, error: 'read failed: 1312' });
+  status = 0;
+  stdout = '{"ok":true,"exists":false,"hash":""}';
+  assert.deepEqual(vault.inspectActive(), { exists: false, hash: '' });
+});
+
+
+const policyFailures = [
+  ['structured language mode', { stdout: '{"ok":false,"reason":"constrained-language"}' }],
+  ['localized Add-Type error', { stderr: 'Add-Type : blockiertes Kommando\n    + FullyQualifiedErrorId : CannotDefineNewType,Microsoft.PowerShell.Commands.AddTypeCommand' }],
+  ['Add-Type PermissionDenied', { stderr: '    + CategoryInfo : PermissionDenied: (:) [Add-Type], PSNotSupportedException' }],
+  ['PowerShell method restriction', { stderr: '    + FullyQualifiedErrorId : MethodInvocationNotSupportedInConstrainedLanguage' }],
+  ['explicit Add-Type language mode error', { stderr: 'Add-Type : blocked in ConstrainedLanguage' }]
+];
+
+for (const [name, failure] of policyFailures) {
+  test(`Windows vault classifies ${name} and logs only a safe diagnostic`, () => {
+    const secret = 'synthetic-token-that-must-stay-redacted';
+    const encoded = Buffer.from(secret).toString('base64');
+    const calls = [];
+    const messages = [];
+    const vault = createCredentialVault({
+      platform: 'win32',
+      logError: message => messages.push(message),
+      runSpawn(command, args, opts) {
+        calls.push(opts.env.AGY_CRED_OP);
+        assert.equal(command, 'powershell.exe');
+        assert.doesNotMatch(JSON.stringify([args, opts.env]), new RegExp(`${secret}|${encoded}`));
+        if (opts.env.AGY_CRED_OP === 'write') assert.equal(opts.input, encoded);
+        return { status: 1, ...failure, stderr: `${failure.stderr || ''}\n${secret} ${encoded}` };
+      }
+    });
+    const info = vault.inspectActive();
+    assert.deepEqual(info, {
+      exists: false, hash: '', unavailable: true, reason: 'constrained-language', error: info.error
+    });
+    assert.match(info.error, /ConstrainedLanguage/);
+    assert.match(info.error, /管理员/);
+    assert.deepEqual(vault.probe(), { supported: false, backend: 'win32-credman', reason: info.error });
+    assert.equal(vault.probe().supported, false);
+    assert.deepEqual(vault.saveActiveTo('test-account'), { ok: false, reason: info.reason, error: info.error });
+    assert.deepEqual(vault.writeSecret('test-secret', secret), {
+      ok: false, available: false, reason: info.reason, error: info.error
+    });
+    assert.deepEqual(calls, ['inspect', 'probe', 'copy', 'write']);
+    assert.equal(messages.length, calls.length);
+    assert.ok(messages.every(message => message.includes(info.reason)));
+    assert.doesNotMatch(JSON.stringify(messages), new RegExp(`${secret}|${encoded}`));
+  });
+}
+
+test('Windows vault redacts unrecognized errors and distinguishes unrelated permission failures', () => {
+  const secret = 'synthetic-token-in-untrusted-errors';
+  const messages = [];
+  const vault = createCredentialVault({
+    platform: 'win32',
+    logError: message => messages.push(message),
+    runSpawn: () => ({
+      status: 1,
+      stdout: JSON.stringify({ ok: false, error: secret }),
+      stderr: `    + CategoryInfo : PermissionDenied: (${secret}) [Get-Item], UnauthorizedAccessException`,
+      error: new Error(secret)
+    })
+  });
+  const result = vault.readSecret('test-secret');
+  assert.equal(result.reason, 'vault-unavailable');
+  assert.equal(result.available, false);
+  assert.equal(messages.length, 1);
+  assert.doesNotMatch(JSON.stringify({ result, messages }), new RegExp(secret));
+});
+
+const sshPolicyEnvelope = JSON.stringify({
+  v: 1, token: Buffer.from('{"id_token_email":"fixture@example.com"}').toString('base64'), scope: null
+});
+
+test('Windows DPAPI policy failures preserve metadata on backup and restore', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-dpapi-policy-'));
+  try {
+    const calls = [];
+    const messages = [];
+    const vault = createCredentialVault({
+      platform: 'win32', sshEnvelopeDir: dir,
+      logError: message => messages.push(message),
+      runSpawn(command, args, { env, input }) {
+        assert.equal(command, 'powershell.exe');
+        assert.match(args.at(-1), /\$ExecutionContext\.SessionState\.LanguageMode/);
+        assert.match(args.at(-1), /\$_\.FullyQualifiedErrorId/);
+        assert.ok(input);
+        calls.push(env.AGY_CRED_OP);
+        return { status: 1, stdout: '{"ok":false,"reason":"constrained-language"}' };
+      }
+    });
+    const target = vault.sshTargetFor('testserver', 'test-account');
+    const write = vault.writeTargetEnvelope(target, sshPolicyEnvelope);
+    assert.deepEqual(write, { ok: false, reason: 'constrained-language', error: write.error });
+    assert.match(write.error, /ConstrainedLanguage/);
+    assert.deepEqual(readdirSync(dir), []);
+    const filename = `${createHash('sha256').update(target).digest('hex')}.dpapi`;
+    writeFileSync(join(dir, filename), 'synthetic-ciphertext');
+    assert.deepEqual(vault.readTargetEnvelope(target), { ...write, exists: false });
+    assert.deepEqual(vault.inspect(target), {
+      exists: false, hash: '', unavailable: true, reason: write.reason, error: write.error
+    });
+    assert.deepEqual(calls, ['protect-envelope', 'unprotect-envelope', 'unprotect-envelope']);
+    assert.equal(messages.length, 3);
+    assert.doesNotMatch(JSON.stringify(messages), /testserver|test-account|synthetic/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const constrainPowerShell = `
+if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {
+  $ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'
+}
+`;
+
+test('Windows PowerShell enforces ConstrainedLanguage on CredMan and DPAPI entry points', { skip: process.platform !== 'win32' }, () => {
+  const vault = createCredentialVault({
+    logError() {},
+    runSpawn(command, args, opts) {
+      const result = spawnSync(command, [...args.slice(0, -1), constrainPowerShell + args.at(-1)], opts);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout.trim(), '{"ok":false,"reason":"constrained-language"}');
+      return result;
+    }
+  });
+  assert.equal(vault.inspectActive().reason, 'constrained-language');
+  const target = vault.sshTargetFor('testserver', 'test-account');
+  assert.equal(vault.writeTargetEnvelope(target, sshPolicyEnvelope).reason, 'constrained-language');
+});
+
+test('Native Windows account status exposes the PowerShell policy failure and writes to stderr', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-accounts-policy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logger = t.mock.method(console, 'error', () => {});
+  const vault = createCredentialVault({
+    platform: 'win32',
+    runSpawn(command, _args, { env }) {
+      assert.equal(command, 'powershell.exe');
+      assert.equal(env.AGY_CRED_OP, 'probe');
+      return { status: 1, stdout: '{"ok":false,"reason":"constrained-language"}' };
+    }
+  });
+  const accounts = createAccountsStore(dir, { vault, home: dir, userDataDir: dir });
+  const state = accounts.list();
+  assert.equal(state.vaultSupported, false);
+  assert.match(state.vaultReason, /ConstrainedLanguage/);
+  assert.throws(() => accounts.prepareAdd(), /ConstrainedLanguage/);
+  assert.equal(logger.mock.callCount(), 1);
+  assert.match(logger.mock.calls[0].arguments[0], /Windows probe failed \(constrained-language\)/);
+});
+
+test('Windows PowerShell DPAPI round trips an SSH envelope in FullLanguage', { skip: process.platform !== 'win32' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-dpapi-roundtrip-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const vault = createCredentialVault({ sshEnvelopeDir: dir });
+  const target = vault.sshTargetFor('testserver', 'test-account');
+  const write = vault.writeTargetEnvelope(target, sshPolicyEnvelope);
+  assert.equal(write.ok, true, write.error);
+  const read = vault.readTargetEnvelope(target);
+  assert.equal(read.envelope, sshPolicyEnvelope, read.error);
+  assert.equal(read.hash, write.hash);
+});
+
+test('PowerShell installer entry points only use allowed types and string methods', () => {
+  for (const filename of ['install.ps1', 'uninstall.ps1']) {
+    const source = readFileSync(new URL(`../${filename}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /\]\s*::|\b(?:Add-Type|New-Object|Invoke-Expression)\b/i);
+    assert.ok([...source.matchAll(/\.([\w]+)\s*\(/g)].every(([, name]) => name === 'Trim'));
+  }
+  const installer = readFileSync(new URL('../install.ps1', import.meta.url), 'utf8');
+  assert.match(installer, /\$agyAppData=\$env:APPDATA/);
+  assert.match(installer, /if\(-not \$agyAppData\)\{\$agyAppData=Join-Path \$env:USERPROFILE 'AppData\\Roaming'\}/);
+});
+
+test('PowerShell installer and uninstaller find bundled Node under ConstrainedLanguage', { skip: process.platform !== 'win32' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-install-policy-'));
+  try {
+    const appData = join(dir, 'custom roaming');
+    const userProfile = join(dir, 'test user');
+    for (const roaming of [appData, join(userProfile, 'AppData', 'Roaming')]) {
+      const runtimeDir = join(roaming, 'Antigravity', 'bin');
+      mkdirSync(runtimeDir, { recursive: true });
+      writeFileSync(join(runtimeDir, 'agy-node.cmd'), `@"${process.execPath}" %*\r\n`);
+    }
+    mkdirSync(join(dir, 'scripts'));
+    for (const action of ['install', 'uninstall']) {
+      copyFileSync(new URL(`../${action}.ps1`, import.meta.url), join(dir, `${action}.ps1`));
+      writeFileSync(join(dir, 'scripts', `${action}.mjs`), `console.log(${JSON.stringify(action)}, process.argv[2])`);
+    }
+    const powershell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    for (const [action, roaming] of [['install', appData], ['uninstall', '']]) {
+      const script = `${constrainPowerShell}\n& $env:AGY_TEST_INSTALLER -Arguments 'example argument'`;
+      const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8', timeout: 12000,
+        env: { ...process.env, PATH: '', APPDATA: roaming, USERPROFILE: userProfile, AGY_TEST_INSTALLER: join(dir, `${action}.ps1`) }
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), `${action} example argument`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
