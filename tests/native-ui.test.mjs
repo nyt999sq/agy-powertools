@@ -7202,6 +7202,74 @@ test('native-ui lazy-loads Beta AI only when a Beta toggle is enabled and dispos
   assert.equal(disposeCalls, 2);
 });
 
+test('mountBetaAi scopes isTurnRunning to current conversation so background turns do not lock prompt enhance or intent predict', async () => {
+  const p = page(true);
+  let mountedArgs = null;
+  let env = null;
+  let execByConv = {
+    'conv-idle': { conversationId: 'conv-idle', status: 1, terminationReason: 1 },
+    'conv-bg': { conversationId: 'conv-bg', status: 2 }
+  };
+  let runningIds = ['conv-bg'];
+  const stored = { enabled: true, betaComposerPredict: true, betaPromptEnhance: true, language: 'zh-CN' };
+
+  p.context.location.pathname = '/c/conv-idle';
+  p.context.__agyPanels = value => { env = value; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyNativeAdapter.executionState = cid => execByConv[cid] ?? null;
+  p.context.__agyNativeAdapter.runningConversationIds = () => runningIds;
+  p.context.__agyInitialSettings = { ...stored };
+  p.context.__agyBetaAi = {
+    mountBetaAi(args) {
+      mountedArgs = args;
+      return { sync() {}, dispose() {} };
+    }
+  };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') {
+        p.context.__agyPowertoolsReceive(req.id, { ...stored });
+      } else {
+        p.context.__agyPowertoolsReceive(req.id, { ok: true });
+      }
+    });
+  };
+
+  vm.runInContext(source, p.context);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.ok(mountedArgs, 'Beta AI should mount when predict/enhance are enabled');
+  // Background conversation is running: global env.isTurnRunning stays true (for auto-switch/update/relaunch safety),
+  // but Beta AI composer features in the idle conversation must NOT be locked out.
+  assert.equal(env.isTurnRunning(), true);
+  assert.equal(mountedArgs.isTurnRunning(), false);
+
+  // Brand-new chat page (no conversation id) also must not be locked out by background conversations.
+  p.context.location.pathname = '/';
+  assert.equal(env.isTurnRunning(), true);
+  assert.equal(mountedArgs.isTurnRunning(), false);
+
+  // When the current conversation itself is running (via executionState), Beta AI sees running = true.
+  p.context.location.pathname = '/c/conv-bg';
+  assert.equal(mountedArgs.isTurnRunning(), true);
+
+  // When executionState for current conversation is not yet hydrated, fallback to runningConversationIds.includes(cid).
+  p.context.location.pathname = '/c/conv-unhydrated';
+  runningIds = ['conv-bg', 'conv-unhydrated'];
+  assert.equal(mountedArgs.isTurnRunning(), true);
+  runningIds = ['conv-bg'];
+  assert.equal(mountedArgs.isTurnRunning(), false);
+
+  // When current conversation has stale/mismatched executionState, fall back to runningConversationIds for current id only.
+  execByConv['conv-idle'] = { conversationId: 'conv-bg', status: 2 };
+  p.context.location.pathname = '/c/conv-idle';
+  assert.equal(mountedArgs.isTurnRunning(), false);
+
+  p.context.__agyPowertools.dispose();
+});
+
 test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, custom provider modal, unified model assignment, and bilingual search with zero middle dots', async () => {
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
   const i18nCode = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
