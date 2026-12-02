@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -18,6 +18,7 @@ import {
   formatSyncWriteError,
   preparePeerRequests,
   readPeerSnapshots,
+  readPeerSnapshotsAsync,
   resolveSyncDir,
   sanitizePeerRequest,
   SYNC_FORMAT,
@@ -583,6 +584,9 @@ for (const change of ['disabling sync', 'enabling privacy', 'excluding CLI usage
     const originalWrite = fsPromises.writeFile;
     const writes = [];
     const rename = t.mock.method(fsPromises, 'rename');
+    const deviceFilePrefix = join(syncDir, 'device-');
+    const publishedSnapshots = () => rename.mock.calls.filter(({ arguments: [, target] }) =>
+      target.startsWith(deviceFilePrefix) && target.endsWith('.json'));
     const write = t.mock.method(fsPromises, 'writeFile', async (path, contents, options) => {
       await originalWrite(path, contents, options);
       if (!path.startsWith(syncDir) || !path.endsWith('.tmp')) return;
@@ -639,12 +643,12 @@ for (const change of ['disabling sync', 'enabling privacy', 'excluding CLI usage
         assert.equal(result.status.enabled, false);
         assert.equal(result.status.lastSyncedAtMs, 0);
         assert.equal(writes.length, 1);
-        assert.equal(rename.mock.callCount(), 0);
+        assert.equal(publishedSnapshots().length, 0);
         assert.deepEqual(files, []);
       } else {
         assert.equal(result.ok, true);
         assert.equal(writes.length, 2);
-        assert.equal(rename.mock.callCount(), 1, 'only the snapshot using current settings may be published');
+        assert.equal(publishedSnapshots().length, 1, 'only the snapshot using current settings may be published');
         assert.deepEqual(files, [`device-${result.status.deviceId}.json`]);
         const snapshot = JSON.parse(readFileSync(join(syncDir, files[0]), 'utf8'));
         if (change === 'enabling privacy') {
@@ -700,6 +704,86 @@ test('disabling sync during an SSH collection skips both peer writes and later h
     await coordinator.flushPendingSync();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('manual peer refresh bypasses folder cooldown, bounds the wait and leaves SSH in the background', { timeout: 5000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-manual-refresh-'));
+  const syncDir = join(root, 'shared');
+  const releaseFolder = Promise.withResolvers();
+  const releaseSsh = Promise.withResolvers();
+  const remoteDashboard = t.mock.fn(async () => ({ requests: [] }));
+  const coordinator = createUsageSyncCoordinator({
+    dataDir: join(root, 'plugin-data'),
+    settingsGetter: () => ({ syncEnabled: true, syncDir, syncSshHosts: 'nas' }),
+    remoteBridge: { dashboard: remoteDashboard },
+    folderSyncCooldownMs: 60_000,
+    home: root
+  });
+  let readdir;
+  try {
+    await coordinator.syncNow();
+    const deviceId = 'fresh-peer';
+    const requests = [{ id: 'new-request', deviceId, status: 'success', timestampMs: Date.now() - 1000 }];
+    writePeerSnapshot(syncDir, `device-${deviceId}.json`, buildPeerSnapshot({ deviceId, deviceName: deviceId, requests }));
+    assert.equal(coordinator.mergedDashboard().requests.length, 0);
+    assert.equal(remoteDashboard.mock.callCount(), 1);
+
+    const originalReaddir = fsPromises.readdir;
+    readdir = t.mock.method(fsPromises, 'readdir', async (path, ...args) => {
+      if (path === syncDir) await releaseFolder.promise;
+      return originalReaddir(path, ...args);
+    });
+    syncBuiltinESMExports();
+    const timedOut = await coordinator.refreshPeers({ peerReadTimeoutMs: 20 });
+    assert.deepEqual(timedOut.requests, []);
+    const pending = coordinator.refreshPeers();
+    releaseFolder.resolve();
+    assert.deepEqual((await pending).requests.map(r => r.id), ['new-request']);
+    assert.equal(readdir.mock.calls.filter(call => call.arguments[0] === syncDir).length, 1);
+
+    remoteDashboard.mock.mockImplementation(() => releaseSsh.promise);
+    const refreshed = coordinator.mergedDashboard({ force: true });
+    assert.deepEqual(refreshed.requests.map(r => r.id), ['new-request']);
+    assert.equal(refreshed.syncStatus.sshSyncing, true);
+    assert.deepEqual(remoteDashboard.mock.calls.at(-1).arguments, ['nas', { force: true, includeCli: true }]);
+  } finally {
+    releaseFolder.resolve();
+    releaseSsh.resolve({ requests: [] });
+    await coordinator.flushPendingSync();
+    readdir?.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('forced merged dashboard and syncNow reread recent local conversations with pinned stamps', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-active-refresh-'));
+  const appDataDir = join(root, 'app-data');
+  const syncDir = join(root, 'shared');
+  const coordinator = createUsageSyncCoordinator({
+    dataDir: join(root, 'plugin-data'),
+    appDataDirGetter: () => appDataDir,
+    settingsGetter: () => ({ syncEnabled: true, syncDir }),
+    home: root
+  });
+  t.after(async () => {
+    await coordinator.flushPendingSync();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const sec = Math.floor(Date.now() / 1000) - 60;
+  const seed = inTok => {
+    seedConversationDb(appDataDir, 'conversation', { requestId: 'request', model: 'Gemini', inTok, cacheTok: 0, outTok: 50, sec });
+    utimesSync(join(appDataDir, 'conversations', 'conversation.db'), sec, sec);
+  };
+  seed(100);
+  assert.equal(coordinator.mergedDashboard().requests[0].inputTokens, 100);
+  seed(110);
+  assert.equal(coordinator.mergedDashboard({ force: true }).requests[0].inputTokens, 110);
+  seed(120);
+  const result = await coordinator.syncNow({ forceDashboard: true, forceSsh: false });
+  assert.equal(result.ok, true);
+  const snapshot = JSON.parse(readFileSync(result.exported.path, 'utf8'));
+  assert.equal(snapshot.requests[0].inputTokens, 120);
 });
 
 test('discoverKnownSshHosts collects unique valid hosts from ssh_windows.json, app_storage.json, and ~/.ssh/config', () => {
@@ -1331,6 +1415,76 @@ test('usage sync preserves and clamps projectName/projectPath and strictly clear
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('sync peer readers cap cached files and drop snapshots outside the active scan', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-peer-cache-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const other = join(root, 'other');
+  mkdirSync(other);
+  const maxEntries = 2 * SYNC_MAX_PEER_FILES;
+  for (let i = 0; i <= maxEntries; i++) {
+    const deviceId = `peer-${String(i).padStart(3, '0')}`;
+    writeFileSync(join(root, `device-${deviceId}.json`), JSON.stringify(buildPeerSnapshot({ deviceId, deviceName: deviceId })));
+  }
+  const options = { maxFilesPerDir: maxEntries + 1 };
+  const syncCache = new Map();
+  const asyncCache = new Map();
+  const first = readPeerSnapshots([root], { ...options, fileCache: syncCache });
+  assert.equal(first.peers.length, maxEntries + 1);
+  assert.deepEqual(await readPeerSnapshotsAsync([root], { ...options, fileCache: asyncCache }), first);
+  for (const cache of [syncCache, asyncCache]) assert.equal(cache.size, maxEntries);
+
+  const removed = syncCache.keys().next().value;
+  rmSync(removed);
+  await readPeerSnapshotsAsync([root], { ...options, fileCache: asyncCache });
+  assert.equal(asyncCache.has(removed), false);
+  readPeerSnapshots([other], { ...options, fileCache: syncCache });
+  await readPeerSnapshotsAsync([other], { ...options, fileCache: asyncCache });
+  assert.equal(syncCache.size, 0);
+  assert.equal(asyncCache.size, 0);
+});
+
+test('a sync config change drops cached peers immediately and removes only unconfigured local SSH snapshots', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-peer-config-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'plugin-data');
+  const localPeers = join(dataDir, 'sync-peers');
+  const oldDir = join(root, 'old-share');
+  const newDir = join(root, 'new-share');
+  let settings = { syncEnabled: true, syncDir: oldDir, syncSshHosts: 'keep-host remove-host' };
+  let canResolveSshConfig = true;
+  const coordinator = createUsageSyncCoordinator({
+    dataDir, settingsGetter: () => settings, home: root,
+    remoteBridge: {
+      resolveConnection: host => {
+        if (!canResolveSshConfig) throw new Error('SSH configuration temporarily unavailable');
+        return { host, configFile: host === 'keep-host' ? join(root, 'ssh-config') : '' };
+      },
+      dashboard: async () => ({})
+    }
+  });
+  for (const [dir, deviceId] of [[oldDir, 'old-device'], [newDir, 'new-device'], [localPeers, 'local-peer']]) {
+    writePeerSnapshot(dir, `device-${deviceId}.json`, buildPeerSnapshot({ deviceId, deviceName: deviceId }));
+  }
+  const initial = await coordinator.syncNow();
+  assert.equal(initial.ok, true);
+  const [kept, removed] = initial.sshCollected;
+  const keepFile = join(localPeers, kept.deviceId + '.json');
+  const removeFile = join(localPeers, removed.deviceId + '.json');
+  assert.equal(statSafeExists(keepFile), true);
+  assert.equal(statSafeExists(removeFile), true);
+  assert.ok(initial.status.peers.some(peer => peer.deviceId === 'old-device'));
+
+  settings = { ...settings, syncDir: newDir, syncSshHosts: 'keep-host' };
+  canResolveSshConfig = false;
+  assert.deepEqual(coordinator.mergedDashboard().syncStatus.peers, []);
+  await coordinator.flushPendingSync();
+  const refreshed = await coordinator.status();
+  assert.deepEqual(refreshed.peers.map(peer => peer.deviceId).sort(), [kept.deviceId, 'local-peer', 'new-device'].sort());
+  assert.equal(statSafeExists(keepFile), true);
+  assert.equal(statSafeExists(removeFile), false);
+  assert.equal(statSafeExists(join(oldDir, removed.deviceId + '.json')), true);
 });
 
 function statSafeExists(target) {

@@ -26,6 +26,11 @@ test('reads provider timings and actual context capacity from protobuf',()=>{
   assert.equal(g.ttftMs,2000);assert.equal(g.streamingMs,5000);assert.equal(g.outputTokens,100);
   assert.equal(g.context.categories[0].tokens,6000);
   assert.throws(()=>fields(Buffer.from([10,8,1])),/Truncated/);
+  // Known model enum backfills modelName when string fields 21 and 19 are absent
+  const enumOnlyGen = bytes(1, concat(integer(3, 1532), bytes(4, concat(integer(2, 100), integer(3, 50)))));
+  const gEnum = decodeGeneration(enumOnlyGen);
+  assert.equal(gEnum.modelEnum, 1532);
+  assert.equal(gEnum.modelName, 'Gemini 4 Neon (High)');
 });
 
 test('real database metrics, complete branch boundary, invalid IDs and transcript fallback',()=>{

@@ -593,3 +593,61 @@ test('an update rolls back when the renderer is healthy but the candidate sideca
   assert.equal(JSON.parse(readFileSync(paths.config, 'utf8')).plugins['agy-powertools'].enabled, true);
   assert.equal(existsSync(job), false);
 });
+
+test('createUpdateCheckStore clears localized release-notes miss cache when recordResult supplies localizedNotes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-update-miss-clear-'));
+  try {
+    let clock = 1_796_100_000_000;
+    let fetchCount = 0;
+    const fetcher = async () => {
+      fetchCount++;
+      return new Response('', { status: 404 });
+    };
+    const store = createUpdateCheckStore(dir, {
+      now: () => clock,
+      localizedMissTtlMs: 60_000
+    });
+
+    // Seed an available release without Japanese notes
+    store.recordResult({
+      status: 'available',
+      version: '2.19.4',
+      channel: 'stable',
+      releaseUrl: 'https://github.com/owner/repo/releases/tag/v2.19.4',
+      notes: 'English notes',
+      canInstall: true
+    }, { currentVersion: '2.19.3' });
+
+    // First localizeNotes call misses (404) and populates miss cache
+    const miss1 = await store.localizeNotes({ version: '2.19.4', language: 'ja', channel: 'stable', fetcher });
+    assert.equal(miss1.notes, '');
+    assert.equal(fetchCount, 1);
+
+    // Second call within TTL hits miss cache without re-fetching
+    const miss2 = await store.localizeNotes({ version: '2.19.4', language: 'ja', channel: 'stable', fetcher });
+    assert.equal(miss2.notes, '');
+    assert.equal(fetchCount, 1);
+
+    // recordResult with Japanese notes must clear the miss entry for stable:2.19.4:ja
+    store.recordResult({
+      status: 'available',
+      version: '2.19.4',
+      channel: 'stable',
+      releaseUrl: 'https://github.com/owner/repo/releases/tag/v2.19.4',
+      notes: 'English notes',
+      localizedNotes: { ja: '日本語リリースノート' },
+      canInstall: true
+    }, { currentVersion: '2.19.3' });
+
+    // Remove persisted localizedNotes from disk to verify the in-memory miss cache was actually cleared
+    const persisted = JSON.parse(readFileSync(join(dir, 'update-check.json'), 'utf8'));
+    delete persisted.latest.localizedNotes;
+    writeFileSync(join(dir, 'update-check.json'), JSON.stringify(persisted));
+
+    const retry = await store.localizeNotes({ version: '2.19.4', language: 'ja', channel: 'stable', fetcher });
+    assert.equal(retry.notes, '');
+    assert.equal(fetchCount, 2, 'miss cache entry must have been cleared by recordResult');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

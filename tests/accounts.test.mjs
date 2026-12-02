@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 import {
   quotaGroupMeta,
+  resolveModelQuotaGroup,
   accountBucketStatus,
   summarizeAccountQuota,
   formatRelativeTime,
@@ -310,9 +311,9 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     mT: 'select-menu',
     nT: 'select-item'
   });
-  vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, projectIdentity, summarizeProjects, distributionProjects }; globalThis.__agyAccounts = { quotaGroupMeta, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate }; })();`, context);
+  vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, projectIdentity, summarizeProjects, distributionProjects }; globalThis.__agyAccounts = { quotaGroupMeta, resolveModelQuotaGroup, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate }; })();`, context);
   vm.runInContext(panelsCode, context);
-  const currentOpts = { enabled: true, language: 'zh-CN', overviewRange: 'weeklyQuota', titlebarQuickPanel: true, multiAccount: true, accountSwitcher: true, accountViewMode: 'list', accountQuotaWindow: '5h', autoSwitchAccount: false, proxyEnabled: false, ...opts };
+  const currentOpts = { enabled: true, language: 'zh-CN', overviewRange: 'weeklyQuota', titlebarQuickPanel: true, multiAccount: true, accountSwitcher: true, accountViewMode: 'list', accountQuotaWindow: '5h', autoSwitchAccount: false, autoSwitchQuotaGroup: 'any', proxyEnabled: false, ...opts };
   const panels = context.__agyPanels({
     version: '2.15.0',
     platform: hooks.platform || '',
@@ -489,6 +490,105 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     findAll
   };
 }
+
+test('Issue #275 pauses dashboard polling while hidden or outside dashboard tabs and resumes once when visible', () => {
+  const loads = [];
+  const intervals = new Set();
+  const visibilityListeners = new Set();
+  const effects = [];
+  const queued = [];
+  let requestedSubagent = '';
+  const document = {
+    hidden: true,
+    createElement: () => ({ dataset: {}, remove() {} }),
+    head: { append() {} },
+    querySelector: () => null,
+    addEventListener(type, listener) { if (type === 'visibilitychange') visibilityListeners.add(listener); },
+    removeEventListener(type, listener) { if (type === 'visibilitychange') visibilityListeners.delete(listener); }
+  };
+  const ui = createPanelHarness(null, { externalSubagents: true }, {
+    document,
+    useEffect: (effect, deps) => queued.push({ effect, deps }),
+    consumeRequestedExternalSubagent: () => { const id = requestedSubagent; requestedSubagent = ''; return id; },
+    onLoadDashboard: force => loads.push(force),
+    setInterval(fn, delay) { const timer = { fn, delay }; intervals.add(timer); return timer; },
+    clearInterval: timer => intervals.delete(timer)
+  });
+  const render = () => {
+    queued.length = 0;
+    const tree = ui.renderPage();
+    queued.forEach(({ effect, deps }, i) => {
+      const previous = effects[i];
+      if (deps && previous?.deps?.length === deps.length && deps.every((dep, j) => Object.is(dep, previous.deps[j]))) return;
+      previous?.cleanup?.();
+      effects[i] = { deps, cleanup: effect() };
+    });
+    return tree;
+  };
+  const unmount = () => {
+    for (const effect of effects.splice(0)) effect.cleanup?.();
+    ui.unmountComponent('page');
+  };
+  const setHidden = hidden => {
+    document.hidden = hidden;
+    for (const listener of visibilityListeners) listener();
+  };
+  const assertPaused = listenerCount => {
+    assert.equal(intervals.size, 0);
+    assert.equal(visibilityListeners.size, listenerCount);
+  };
+  const activeTimer = () => {
+    assert.equal(visibilityListeners.size, 1);
+    assert.deepEqual([...intervals].map(timer => timer.delay), [15000]);
+    return [...intervals][0];
+  };
+
+  let tree = render();
+  assertPaused(1);
+  assert.deepEqual(loads, []);
+  setHidden(false);
+  const timer = activeTimer();
+  setHidden(false);
+  assert.equal(activeTimer(), timer);
+  assert.deepEqual(loads, [false]);
+  timer.fn();
+  assert.deepEqual(loads, [false, false]);
+
+  document.hidden = true;
+  timer.fn();
+  setHidden(true);
+  assertPaused(1);
+  assert.equal(loads.length, 2);
+  setHidden(false);
+  assert.notEqual(activeTimer(), timer);
+  assert.equal(loads.length, 3);
+
+  for (const tab of ['settings', 'quota']) {
+    ui.find(tree, `agy-tab-${tab}`).props.onClick();
+    tree = render();
+    setHidden(true);
+    setHidden(false);
+    assertPaused(0);
+    assert.equal(loads.length, 3);
+  }
+  for (const tab of ['overview', 'requests', 'errors', 'pricing']) {
+    const previousTimer = [...intervals][0];
+    const previousLoads = loads.length;
+    ui.find(tree, `agy-tab-${tab}`).props.onClick();
+    tree = render();
+    assert.notEqual(activeTimer(), previousTimer);
+    assert.equal(loads.length, previousLoads + 1);
+  }
+
+  unmount();
+  assertPaused(0);
+  requestedSubagent = 'sub_no_dashboard';
+  const previousLoads = loads.length;
+  assert.equal(render().props.initialSessionId, 'sub_no_dashboard');
+  assertPaused(0);
+  assert.equal(loads.length, previousLoads);
+  unmount();
+});
 
 test('AccountSwitcher, Quotas, and Settings implement master switch risk warning, Argon group, integrated native settings, and refresh controls', () => {
   const now = Date.now();
@@ -673,6 +773,34 @@ test('AccountSwitcher, Quotas, and Settings implement master switch risk warning
   }
 });
 
+
+test('Overview shows expired quota and reconciles request totals with Health tooltips', () => {
+  const now = Date.now();
+  const day = 86_400_000;
+  const rangeStart = now - 4 * day;
+  const ui = createPanelHarness(null, { multiAccount: false }, {
+    account: { groups: [{ buckets: [{ bucketId: 'gemini-weekly', resetTimeMs: rangeStart, remainingFraction: 0.5 }] }] }
+  });
+  const request = (id, timestampMs, status, retryErrors = []) => ({ id, timestampMs, model: 'Gemini', status, retryErrors });
+  const tree = ui.renderOverview({ requests: [
+    request('success', rangeStart + 1000, 'success', ['429', '503']),
+    request('recorded-with-success', rangeStart + 2000, 'recorded'),
+    request('recorded-alone', rangeStart + day + 60_000, 'recorded')
+  ] });
+  assert.equal(ui.collectText(ui.find(tree, 'agy-range-summary')), '本轮周限额已过重置时间，待刷新最新周期');
+  const [requestsCard] = ui.findAll(tree, node => node.props?.className === 'pt-card pt-metric');
+  assert.equal(ui.collectText(ui.findAll(requestsCard, node => node.props?.className === 'pt-value')[0]), '3');
+  assert.match(ui.collectText(requestsCard), /1 成功\s+0 错误\s+2 已记录\s+2 重试错误/);
+
+  const [row] = ui.findAll(tree, node => node.props?.className === 'pt-health-row');
+  assert.match(ui.collectText(row), /100%/);
+  const cells = ui.findAll(row, node => node.props?.className === 'pt-health-cell');
+  assert.equal(cells[0].props['data-pt-tip'], '1/1 成功 + 1 已记录 / 2 重试错误');
+  assert.equal(cells[8].props['data-pt-tip'], '1 已记录');
+  assert.ok(cells[8].props.style.background);
+  assert.equal(cells[1].props['data-pt-tip'], '无请求');
+  assert.equal(cells[1].props.style, undefined);
+});
 
 test('Overview defaults to Current weekly quota (本轮周限额内用量), displays exact reset timestamps without middle dots, and exposes Settings control', () => {
   const now = Date.now();
@@ -3101,7 +3229,7 @@ test('Advanced tab, inline (Beta) tags, uniform Select dropdowns, Custom Provide
   assert.equal(freshUi.find(freshUi.renderPage(), 'agy-tab-pricing').props['aria-current'], 'page');
 });
 
-test('v2.17.2 UI: Progress supports failed/skipped & stops spinning when idle, NetworkProxySection surfaces autoRelaunchState warnings, and betaActivityTranslate hides in manual mode', () => {
+test('v2.17.2 UI: Progress supports failed/skipped & stops spinning when idle, NetworkProxySection surfaces autoRelaunchState warnings, and betaActivityTranslate is an independent translation toggle', () => {
   // 1. Progress(): renders complete, running (spinning only when live), failed, skipped, pending
   const allTasks = [
     { status: 'complete', title: 'Done step' },
@@ -3208,51 +3336,72 @@ test('v2.17.2 UI: Progress supports failed/skipped & stops spinning when idle, N
     assert.equal(cleanProxyUi.find(st, 'agy-proxy-circuit-warning'), null);
   }
 
-  // 3. betaActivityTranslate toggle: visible in auto mode, hidden in manual mode, exact bilingual strings & search keywords
+  // 3. betaActivityTranslate toggle: independent sibling toggle visible in auto/manual modes and when betaThinkingTranslate is off
   const changes = [];
+  let clearCacheCalls = 0;
   const autoUi = createPanelHarness(null, {
     enabled: true,
     language: 'zh-CN',
     betaThinkingTranslate: true,
     betaThinkingTrigger: 'auto',
     betaActivityTranslate: false
-  }, { onChange: p => changes.push(p) });
+  }, {
+    onChange: p => changes.push(p),
+    betaClearTranslateCache: async () => { clearCacheCalls++; return { ok: true }; }
+  });
   let betaTree = autoUi.renderSettings();
   autoUi.find(betaTree, 'agy-settings-cat-beta').props.onClick();
   betaTree = autoUi.renderSettings();
   const actRow = autoUi.find(betaTree, 'agy-setting-row-betaActivityTranslate');
   const actSwitch = autoUi.find(betaTree, 'agy-setting-betaActivityTranslate');
-  assert.ok(actRow && actSwitch, 'betaActivityTranslate must be visible when betaThinkingTrigger is auto');
-  const actTextZh = autoUi.collectText(actRow);
+  assert.ok(actRow && actSwitch, 'betaActivityTranslate must be visible in Translation group');
+  const actTextZh = `${autoUi.collectText(actRow.props.label)} ${actRow.props.description || ''}`;
   assert.ok(actTextZh.includes('同步翻译步骤与命令摘要'));
-  assert.ok(actTextZh.includes('默认关闭。在自动翻译模式下同步翻译任务步骤、阶段状态与命令摘要，悬停可对照原文。'));
+  assert.ok(actTextZh.includes('默认关闭。自动翻译任务步骤、阶段状态与命令摘要，悬停可对照原文；独立于思维过程翻译开关，共享翻译引擎与目标语言。'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(actTextZh), false);
   actSwitch.props.onCheckedChange(true);
   assert.deepEqual({ ...changes.at(-1) }, { betaActivityTranslate: true });
 
-  // Switching trigger mode to manual hides betaActivityTranslate cleanly
+  // Switching trigger mode to manual keeps betaActivityTranslate visible and active
   autoUi.find(betaTree, 'agy-beta-trigger-select-manual').props.onClick();
   betaTree = autoUi.renderSettings();
-  assert.equal(autoUi.find(betaTree, 'agy-setting-row-betaActivityTranslate'), null);
-  assert.equal(autoUi.find(betaTree, 'agy-setting-betaActivityTranslate'), null);
+  assert.ok(autoUi.find(betaTree, 'agy-setting-row-betaActivityTranslate'));
+  assert.ok(autoUi.find(betaTree, 'agy-setting-betaActivityTranslate'));
 
-  // Verify English strings in auto mode and hidden in manual mode
+  // Turning off betaThinkingTranslate still keeps betaActivityTranslate visible with shared engine, target language & clear cache controls
+  autoUi.find(betaTree, 'agy-setting-betaThinkingTranslate').props.onCheckedChange(false);
+  betaTree = autoUi.renderSettings();
+  assert.equal(autoUi.find(betaTree, 'agy-setting-row-betaThinkingOptions'), null);
+  assert.ok(autoUi.find(betaTree, 'agy-setting-row-betaActivityTranslate'));
+  assert.ok(autoUi.find(betaTree, 'agy-setting-row-betaActivityOptions'));
+  assert.ok(autoUi.find(betaTree, 'agy-beta-activity-engine-select'));
+  assert.ok(autoUi.find(betaTree, 'agy-beta-activity-target-lang-select'));
+  assert.ok(autoUi.find(betaTree, 'agy-beta-activity-clear-cache'));
+  autoUi.find(betaTree, 'agy-beta-activity-engine-select-ai').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { betaThinkingEngine: 'ai' });
+  autoUi.find(betaTree, 'agy-beta-activity-target-lang-select-en').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { betaTranslateTargetLang: 'en' });
+  autoUi.find(betaTree, 'agy-beta-activity-clear-cache').props.onClick();
+  assert.equal(clearCacheCalls, 1);
+
+  // Verify English strings when betaThinkingTranslate is off and trigger is manual
   const enAutoUi = createPanelHarness(null, {
     enabled: true,
     language: 'en',
-    betaThinkingTranslate: true,
-    betaThinkingTrigger: 'auto',
+    betaThinkingTranslate: false,
+    betaThinkingTrigger: 'manual',
     betaActivityTranslate: false
   });
   let enTree = enAutoUi.renderSettings();
   enAutoUi.find(enTree, 'agy-settings-cat-beta').props.onClick();
   enTree = enAutoUi.renderSettings();
-  const actTextEn = enAutoUi.collectText(enAutoUi.find(enTree, 'agy-setting-row-betaActivityTranslate'));
+  const enActRow = enAutoUi.find(enTree, 'agy-setting-row-betaActivityTranslate');
+  const actTextEn = `${enAutoUi.collectText(enActRow.props.label)} ${enActRow.props.description || ''}`;
   assert.ok(actTextEn.includes('Translate steps & command summaries'));
-  assert.ok(actTextEn.includes('Disabled by default. In auto mode, also translates step lists, live focus labels, and command summaries with original text on hover.'));
+  assert.ok(actTextEn.includes('Disabled by default. Automatically translates task steps, phase status, and command summaries with original text on hover; independent of thinking translation and shares the same engine and target language.'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(actTextEn), false);
 
-  // Search keywords find betaThinkingTranslate section from General tab
+  // Search keywords find betaActivityTranslate section from General tab even when betaThinkingTranslate is false
   enAutoUi.find(enTree, 'agy-settings-cat-general').props.onClick();
   enTree = enAutoUi.renderSettings();
   for (const kw of ['活动', '步骤', '命令摘要', 'activity', 'steps', 'command']) {
@@ -3635,7 +3784,8 @@ test('Issue #135 Settings renders pasteCollapse toggle and subordinate threshold
   const enRowText = `${enUi.collectText(enRow)} ${enRow.props.description || ''}`;
   const enDrawerText = enUi.collectText(enUi.find(enTree, 'agy-setting-row-pasteCollapseThreshold'));
   assert.ok(enRowText.includes('Auto-attach long pasted text'));
-  assert.ok(enRowText.includes('private conversation directory'));
+  assert.ok(enRowText.includes('local PowerTools data directory'));
+  assert.ok(enRowText.includes('up to 32 MiB'));
   assert.ok(enDrawerText.includes('Threshold'));
   assert.ok(enDrawerText.includes('2,000 chars'));
   assert.equal(/[\u4e00-\u9fff]/.test(enRowText + enDrawerText), false);
@@ -4712,134 +4862,6 @@ test('Issue #228 follow-up: custom provider thinking levels match model capabili
   assert.ok(ui.find(pane, 'agy-setting-externalWorkerEffort-high'));
   assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-medium'), null);
   assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-xhigh'), null);
-});
-
-test('Settings keeps saved Codex effort visible on catalog fallback, warns on unconfigured Codex model, and Workspace renders live activeAction, stall warning, rerouted/worktree/audit badges', async () => {
-  const changes = [];
-  const codexCatalog = {
-    available: true,
-    version: '0.172.0',
-    source: 'codex-cli',
-    path: '/usr/local/bin/codex',
-    catalogSource: 'models-cache',
-    defaultModel: 'gpt-6.2-sol',
-    defaultEffort: 'high',
-    models: [
-      {
-        model: 'gpt-6.2-sol',
-        displayName: 'GPT-6.2-Sol',
-        isDefault: true,
-        defaultReasoningEffort: 'high',
-        supportedReasoningEfforts: [
-          { reasoningEffort: 'low', description: 'Fast' },
-          { reasoningEffort: 'high', description: 'Deep' },
-          { reasoningEffort: 'max', description: 'Maximum' }
-        ]
-      }
-    ]
-  };
-
-  const workerDetail = {
-    sessionId: 'codex_live_stall_1',
-    backend: 'codex',
-    role: 'Codex Reviewer',
-    target: 'codex::gpt-6.2-sol',
-    model: 'gpt-6.2-sol',
-    actualModel: 'gpt-6.1-sol',
-    rerouted: true,
-    reroutedFrom: 'gpt-6.2-sol',
-    reasoningEffort: 'max',
-    status: 'running',
-    phase: 'thinking',
-    activeAction: 'Preparing',
-    startedAt: 1000,
-    updatedAt: 2000,
-    durationMs: 195_000,
-    usage: { inputTokens: 1200, cachedInputTokens: 600, outputTokens: 80, totalTokens: 1280 },
-    turns: [{ id: 't1', prompt: 'Audit repo', steps: [{ index: 1, thinking: 'Checking...', text: '', toolCalls: [] }], status: 'running' }]
-  };
-  const runningWorker = {
-    sessionId: workerDetail.sessionId,
-    status: 'running',
-    phase: 'tool',
-    activeAction: 'Running: npm test',
-    stalled: true,
-    silentMs: 195_000,
-    stallWarning: 'No new events for 195s (phase: tool, action: Running: npm test)',
-    worktreePath: '/tmp/worktrees/codex_live_stall_1',
-    changeAudit: { passed: false, changedFiles: ['a.js'], outOfScopeFiles: ['a.js'], reasons: ['Files modified outside allowedFiles: a.js'] }
-  };
-
-  const ui = createPanelHarness(
-    null,
-    {
-      enabled: true,
-      language: 'zh-CN',
-      externalSubagents: true,
-      externalWorkerTarget: 'codex::legacy-removed-model',
-      externalCodexEffort: 'max',
-      externalPermission: 'read-only'
-    },
-    {
-      onChange: patch => changes.push(patch),
-      externalWorkers: () => ({ codex: codexCatalog, active: [runningWorker], recent: [] }),
-      externalWorkerDetail: id => (id === 'codex_live_stall_1' ? workerDetail : null),
-      listExternalWorkers: async () => ({ ok: true, enabled: true, codex: codexCatalog, providers: [], activeWorkers: [runningWorker], recentWorkers: [] }),
-      getExternalWorkerStatus: async () => ({ active: [runningWorker], recent: [] }),
-      getExternalWorkerDetail: async id => ({ ok: true, session: id === 'codex_live_stall_1' ? workerDetail : null })
-    }
-  );
-
-  // 1. Settings (Beta tab) shows unconfigured-model warning AND keeps saved effort visible inside the 3-column picker
-  let settingsTree = ui.renderSettings();
-  ui.find(settingsTree, 'agy-settings-cat-beta').props.onClick();
-  settingsTree = ui.renderSettings();
-  const drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
-  assert.ok(drawer);
-  const warningNode = ui.find(drawer, 'agy-setting-externalWorkerTarget-warning');
-  assert.ok(warningNode, 'Unconfigured saved Codex model must display a clear warning');
-  ui.find(drawer, 'agy-setting-externalWorkerTarget').props.onClick();
-  settingsTree = ui.renderSettings();
-  const effortPane = ui.find(settingsTree, 'agy-external-effort-pane');
-  assert.ok(effortPane, 'Thinking effort pane must remain visible when saved Codex model misses catalog');
-  assert.ok(ui.find(effortPane, 'agy-setting-externalWorkerEffort-max'));
-  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
-
-  // 2. Overview row shows stalled amber indicator and zero middle dots
-  const ovTree = ui.renderOverviewExternalWorkers();
-  assert.ok(ui.find(ovTree, 'agy-external-worker-row-stalled-codex_live_stall_1'), 'Overview row should render stalled icon');
-  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(ovTree)), false);
-
-  // 3. SubagentWorkspaceView renders activeAction, soft stall warning, rerouted badge, worktree badge, and audit warning
-  const wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'codex_live_stall_1' });
-  const liveNode = ui.find(wsTree, 'agy-subws-live-status');
-  assert.ok(liveNode);
-  assert.match(ui.collectText(liveNode), /正在执行工具… Running: npm test/);
-  const stallNode = ui.find(wsTree, 'agy-subws-stall-warning');
-  assert.ok(stallNode);
-  assert.equal(ui.collectText(stallNode), runningWorker.stallWarning);
-  assert.ok(ui.collectText(ui.find(wsTree, 'agy-subws-rerouted-badge')).includes('rerouted -> gpt-6.1-sol'));
-  assert.ok(ui.find(wsTree, 'agy-subws-worktree-badge'));
-  assert.ok(ui.find(wsTree, 'agy-subws-audit-warning'));
-  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(wsTree)), false);
-});
-
-test('Subagent workspace clears a cached stall and action after progress resumes or the worker finishes', () => {
-  const detail = {
-    sessionId: 'codex_recovered', status: 'running', phase: 'tool', activeAction: 'Old action',
-    stalled: true, silentMs: 200_000, stallWarning: 'Old warning', turns: [{ prompt: 'Cached conversation' }]
-  };
-  for (const status of ['running', 'completed']) {
-    const summary = { sessionId: detail.sessionId, status, phase: 'thinking', activeAction: '' };
-    const ui = createPanelHarness(null, { externalSubagents: true }, {
-      externalWorkerDetail: () => detail,
-      externalWorkers: () => status === 'running' ? { active: [summary] } : { recent: [summary] }
-    });
-    const tree = ui.renderSubagentWorkspace({ initialSessionId: detail.sessionId });
-    assert.equal(ui.collectText(ui.find(tree, 'agy-subws-prompt-0')), 'Cached conversation');
-    assert.equal(ui.find(tree, 'agy-subws-stall-warning'), null);
-    assert.doesNotMatch(ui.collectText(tree), /Old action|Old warning/);
-  }
 });
 
 test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Collapsible, Native User Bubble, and Escape handling work cleanly', () => {
@@ -6658,4 +6680,647 @@ test('Issue #225: unified Settings typography keeps sub-settings and slider labe
   ui.find(tree, 'agy-settings-cat-accounts').props.onClick();
   tree = ui.renderSettings();
   assert.ok(ui.findAll(tree, n => n.props?.className === 'pt-proxy-field-label').length >= 2);
+});
+
+test('createAccountsStore preserves availableModels across reload for auto-switch capability filtering', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-accounts-models-'));
+  try {
+    const vault = createFakeVault({ 'gemini:antigravity': 'token-A' });
+    const store1 = createAccountsStore(dir, { vault });
+    store1.syncActive({
+      email: 'alpha@example.com',
+      name: 'Alpha',
+      tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      availableModels: ['Gemini 4 Carbon (High)', 'Claude Opus 5.5', 'Gemini 4 Carbon (High)']
+    });
+
+    // Reload from disk via a fresh store instance
+    const store2 = createAccountsStore(dir, { vault });
+    const listed = store2.list();
+    assert.equal(listed.accounts.length, 1);
+    assert.deepEqual(listed.accounts[0].availableModels, ['Gemini 4 Carbon (High)', 'Claude Opus 5.5']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Issue #250: resolveModelQuotaGroup, strict target group matching, and autoSwitchQuotaGroup ranking work across any/active/gemini/claude', async () => {
+  const { rankAutoSwitchCandidates } = await import('../lib/account-helpers.mjs');
+  const now = 1_700_000_000_000;
+
+  // 1. resolveModelQuotaGroup maps Gemini, Claude/GPT/OpenAI/3p, and Argon accurately
+  assert.equal(resolveModelQuotaGroup('Gemini 4 Neon (High)'), 'gemini');
+  assert.equal(resolveModelQuotaGroup('Orchestrator (Gemini 4 Carbon)'), 'gemini');
+  assert.equal(resolveModelQuotaGroup('Orchestrator'), 'gemini');
+  assert.equal(resolveModelQuotaGroup('Claude Opus 5.5'), 'claude');
+  assert.equal(resolveModelQuotaGroup('Orchestrator (Claude Sonnet 4.6)'), 'claude');
+  assert.equal(resolveModelQuotaGroup('GPT-5.4'), 'claude');
+  assert.equal(resolveModelQuotaGroup('OpenAI o3'), 'claude');
+  assert.equal(resolveModelQuotaGroup('3p-5h'), 'claude');
+  assert.equal(resolveModelQuotaGroup('Gemini 4 Argon'), 'argon');
+  assert.equal(resolveModelQuotaGroup('Gemini 4 Argon', [{ displayName: 'Gemini Models' }, { displayName: 'Gemini 4 Argon' }]), 'argon');
+  assert.equal(resolveModelQuotaGroup('Gemini 4 Argon', [{ displayName: 'Gemini Models' }, { displayName: 'Claude and GPT models' }]), 'gemini');
+  assert.equal(resolveModelQuotaGroup(''), '');
+  assert.equal(resolveModelQuotaGroup('Unknown Custom Model'), '');
+
+  const claudeOnlyAcct = {
+    id: 'claude-only', email: 'claude@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    availableModels: ['Claude Opus 5.5'],
+    groups: [
+      { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 1, resetTimeMs: null }] }
+    ]
+  };
+  const geminiOnlyAcct = {
+    id: 'gemini-only', email: 'gemini@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    availableModels: ['Gemini 4 Neon (High)'],
+    groups: [
+      { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.85, resetTimeMs: now + 3600_000 }] }
+    ]
+  };
+  const geminiDepletedClaudeFull = {
+    id: 'g0-c100', email: 'g0c100@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    availableModels: ['Gemini 4 Neon (High)', 'Claude Opus 5.5'],
+    groups: [
+      { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.02, resetTimeMs: now + 3600_000 }] },
+      { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.95, resetTimeMs: now + 3600_000 }] }
+    ]
+  };
+  const geminiFullClaudeDepleted = {
+    id: 'g90-c0', email: 'g90c0@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    availableModels: ['Gemini 4 Neon (High)', 'Claude Opus 5.5'],
+    groups: [
+      { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9, resetTimeMs: now + 3600_000 }] },
+      { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.01, resetTimeMs: now + 3600_000 }] }
+    ]
+  };
+  const unsyncedFresh = {
+    id: 'fresh-unsynced', email: 'fresh@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    groups: []
+  };
+
+  // 2. Bug fix: explicit depletedGroupKey MUST NOT silently fall back to summary.groups[0] when missing that group
+  const strictGemini = rankAutoSwitchCandidates([claudeOnlyAcct, unsyncedFresh], 'active', 'gemini', now, 0.05);
+  assert.deepEqual(strictGemini.map(r => r.acct.id), ['fresh-unsynced']);
+
+  // 3. autoSwitchQuotaGroup === 'gemini' ranks strictly on Gemini even when activeModel is Claude!
+  const geminiMode = rankAutoSwitchCandidates(
+    [claudeOnlyAcct, geminiOnlyAcct, geminiDepletedClaudeFull, geminiFullClaudeDepleted],
+    'active',
+    'gemini',
+    now,
+    0.05,
+    { activeModel: 'Claude Opus 5.5', autoSwitchQuotaGroup: 'gemini' }
+  );
+  assert.deepEqual(geminiMode.map(r => r.acct.id), ['g90-c0', 'gemini-only']);
+
+  // 4. autoSwitchQuotaGroup === 'claude' ranks strictly on Claude even when activeModel is Gemini!
+  const claudeMode = rankAutoSwitchCandidates(
+    [claudeOnlyAcct, geminiOnlyAcct, geminiDepletedClaudeFull, geminiFullClaudeDepleted],
+    'active',
+    'claude',
+    now,
+    0.05,
+    { activeModel: 'Gemini 4 Neon (High)', autoSwitchQuotaGroup: 'claude' }
+  );
+  assert.deepEqual(claudeMode.map(r => r.acct.id), ['claude-only', 'g0-c100']);
+
+  // 5. autoSwitchQuotaGroup === 'active' derives target group from activeModel and enforces model compatibility
+  const activeClaude = rankAutoSwitchCandidates(
+    [claudeOnlyAcct, geminiOnlyAcct, geminiDepletedClaudeFull, geminiFullClaudeDepleted],
+    'active',
+    '',
+    now,
+    0.05,
+    { activeModel: 'Claude Opus 5.5', autoSwitchQuotaGroup: 'active' }
+  );
+  assert.deepEqual(activeClaude.map(r => r.acct.id), ['claude-only', 'g0-c100']);
+
+  const activeGemini = rankAutoSwitchCandidates(
+    [claudeOnlyAcct, geminiOnlyAcct, geminiDepletedClaudeFull, geminiFullClaudeDepleted],
+    'active',
+    '',
+    now,
+    0.05,
+    { activeModel: 'Gemini 4 Neon (High)', autoSwitchQuotaGroup: 'active' }
+  );
+  assert.deepEqual(activeGemini.map(r => r.acct.id), ['g90-c0', 'gemini-only']);
+
+  // 6. createAccountsStore.pickAutoSwitch threads autoSwitchQuotaGroup through to rankAutoSwitchCandidates
+  const dir = mkdtempSync(join(tmpdir(), 'agy-accounts-qgroup-'));
+  try {
+    const vault = createFakeVault({ 'gemini:antigravity': 'token-A' });
+    const store = createAccountsStore(dir, { now: () => now, vault });
+    store.syncActive({
+      email: 'alpha@example.com',
+      name: 'Alpha',
+      tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      groups: [
+        { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0, resetTimeMs: now + 3600_000 }] },
+        { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.9, resetTimeMs: now + 3600_000 }] }
+      ]
+    });
+    vault.slots.set('gemini:antigravity', 'token-B');
+    store.syncActive({
+      email: 'beta@example.com',
+      name: 'Beta',
+      tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      availableModels: ['Gemini 4 Neon (High)'],
+      groups: [
+        { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9, resetTimeMs: now + 3600_000 }] }
+      ]
+    });
+    vault.slots.set('gemini:antigravity', 'token-A');
+    store.syncActive({
+      email: 'alpha@example.com',
+      name: 'Alpha',
+      tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      groups: [
+        { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0, resetTimeMs: now + 3600_000 }] },
+        { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.9, resetTimeMs: now + 3600_000 }] }
+      ]
+    });
+    const pickedGemini = store.pickAutoSwitch('gemini', { activeModel: 'Claude Opus 5.5', autoSwitchQuotaGroup: 'gemini' });
+    assert.equal(pickedGemini.candidate?.email, 'beta@example.com');
+    const pickedClaude = store.pickAutoSwitch('claude', { activeModel: 'Gemini 4 Neon (High)', autoSwitchQuotaGroup: 'claude' });
+    assert.equal(pickedClaude.candidate, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Issue #250: Settings renders autoSwitchQuotaGroup sub-row conditionally under autoSwitchAccount, indexes search keywords, and Quotas toolbar tooltip reflects non-default filter', () => {
+  const changes = [];
+  const accountsData = {
+    activeId: 'acct-a',
+    vaultSupported: true,
+    accounts: [
+      { id: 'acct-a', email: 'alpha@example.com', name: 'Alpha', hasCredential: true, disabled: false, groups: [] }
+    ]
+  };
+  const ui = createPanelHarness(accountsData, { enabled: true, language: 'zh-CN', multiAccount: true, autoSwitchAccount: false, autoSwitchQuotaGroup: 'any' }, {
+    onChange: patch => changes.push({ ...patch })
+  });
+
+  // 1. Navigate to Accounts tab in Settings: sub-row hidden when autoSwitchAccount is false
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-accounts').props.onClick();
+  tree = ui.renderSettings();
+  const toggleSwitch = ui.find(tree, 'agy-setting-autoSwitchAccount');
+  assert.ok(toggleSwitch);
+  assert.equal(ui.find(tree, 'agy-setting-row-autoSwitchQuotaGroup'), null);
+
+  // 2. Enable autoSwitchAccount -> sub-row renders with pt-bubble-panel, pt-bubble-title, and 4-option Select
+  toggleSwitch.props.onCheckedChange(true);
+  assert.deepEqual(changes.at(-1), { autoSwitchAccount: true });
+  tree = ui.renderSettings();
+  const drawer = ui.find(tree, 'agy-setting-row-autoSwitchQuotaGroup');
+  const selectEl = ui.find(tree, 'agy-setting-autoSwitchQuotaGroup');
+  assert.ok(drawer && selectEl);
+  assert.equal(drawer.props.className, 'pt-bubble-panel');
+  assert.equal(ui.findAll(drawer, n => n.props?.className === 'pt-bubble-title').length, 1);
+  const drawerText = ui.collectText(drawer);
+  assert.ok(drawerText.includes('触发额度分组'));
+  assert.ok(drawerText.includes('控制哪组 5 小时或周额度耗尽时触发自动切号'));
+  assert.ok(ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-any'));
+  assert.ok(ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-active'));
+  assert.ok(ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-gemini'));
+  assert.ok(ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-claude'));
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(drawerText), false);
+
+  // Changing dropdown updates autoSwitchQuotaGroup
+  ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-gemini').props.onClick();
+  assert.deepEqual(changes.at(-1), { autoSwitchQuotaGroup: 'gemini' });
+
+  // 3. Quotas toolbar tooltip omits group suffix on default 'any' and shows localized suffix on non-default
+  let quotasTree = ui.renderQuotas();
+  const autoCtrl = ui.find(quotasTree, 'agy-autoswitch-control');
+  assert.ok(autoCtrl);
+  assert.ok(autoCtrl.props['data-pt-tip'].includes('触发额度分组: 仅 Gemini 额度'));
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(autoCtrl.props['data-pt-tip']), false);
+
+  const defaultQuotasUi = createPanelHarness(accountsData, { enabled: true, language: 'zh-CN', multiAccount: true, autoSwitchAccount: true, autoSwitchQuotaGroup: 'any' });
+  const defaultCtrl = defaultQuotasUi.find(defaultQuotasUi.renderQuotas(), 'agy-autoswitch-control');
+  assert.ok(defaultCtrl);
+  assert.equal(defaultCtrl.props['data-pt-tip'].includes('触发额度分组'), false);
+
+  // 4. English Settings + cross-category search discovery + English Quotas tooltip
+  const enUi = createPanelHarness(accountsData, { enabled: true, language: 'en', multiAccount: true, autoSwitchAccount: true, autoSwitchQuotaGroup: 'active' });
+  let enTree = enUi.renderSettings();
+  enUi.find(enTree, 'agy-settings-search').props.onChange({ target: { value: 'Trigger quota group' } });
+  enTree = enUi.renderSettings();
+  const enDrawer = enUi.find(enTree, 'agy-setting-row-autoSwitchQuotaGroup');
+  assert.ok(enDrawer);
+  const enDrawerText = enUi.collectText(enDrawer);
+  assert.ok(enDrawerText.includes('Trigger quota group'));
+  assert.ok(enDrawerText.includes('Follow active model group'));
+  assert.equal(/[\u4e00-\u9fff]/.test(enDrawerText), false);
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(enDrawerText), false);
+
+  const enCtrl = enUi.find(enUi.renderQuotas(), 'agy-autoswitch-control');
+  assert.ok(enCtrl.props['data-pt-tip'].includes('Trigger quota group: Follow active model group'));
+  assert.equal(/[\u4e00-\u9fff\u00b7\u2022\u2027\u30fb]/.test(enCtrl.props['data-pt-tip']), false);
+});
+
+test('PR #255: ExternalSubagentsSection preserves saved Codex effort, warns on unconfigured Codex model for non-degraded catalogs, and suppresses false positives on config-toml fallback', async () => {
+  const buildSettingsHarness = ({ language = 'zh-CN', workerTarget, savedEffort, codexCatalog }) => {
+    const runEffects = [];
+    const ui = createPanelHarness(
+      null,
+      {
+        enabled: true,
+        language,
+        externalSubagents: true,
+        externalWorkerTarget: workerTarget,
+        externalCodexEffort: savedEffort,
+        externalPermission: 'read-only'
+      },
+      {
+        useEffect: fn => runEffects.push(fn),
+        externalWorkers: () => ({ codex: codexCatalog, active: [], recent: [] }),
+        listExternalWorkers: async () => ({ ok: true, enabled: true, codex: codexCatalog, providers: [], activeWorkers: [], recentWorkers: [] }),
+        betaProviders: () => [],
+        betaProvidersList: async () => ({ ok: true, providers: [] })
+      }
+    );
+    let tree = ui.renderSettings();
+    ui.find(tree, 'agy-settings-cat-beta').props.onClick();
+    tree = ui.renderSettings();
+    for (const fn of runEffects.splice(0)) fn();
+    return { ui };
+  };
+
+  // 1. Non-degraded catalog ('app-server' & 'models-cache'): missing Codex model shows warning AND keeps saved effort visible
+  for (const catalogSource of ['app-server', 'models-cache']) {
+    const { ui } = buildSettingsHarness({
+      language: 'zh-CN',
+      workerTarget: 'codex::legacy-removed-model',
+      savedEffort: 'xhigh',
+      codexCatalog: {
+        available: true,
+        source: 'codex-cli',
+        catalogSource,
+        defaultModel: 'gpt-5.4',
+        defaultEffort: 'high',
+        models: [
+          { model: 'gpt-5.4', defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }, { reasoningEffort: 'high', description: '' }] }
+        ]
+      }
+    });
+    await new Promise(r => setImmediate(r));
+    let tree = ui.renderSettings();
+    let drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
+    assert.ok(drawer, `${catalogSource}: drawer must render`);
+
+    const targetRow = ui.find(drawer, 'agy-setting-row-externalWorkerTarget');
+    const warning = ui.find(targetRow, 'agy-setting-externalWorkerTarget-warning');
+    assert.ok(warning, `${catalogSource}: unconfigured Codex model warning must render`);
+    const warningText = ui.collectText(warning);
+    assert.equal(warningText, '当前所选模型不在本机 Codex 已配置模型列表中，请重新选择或刷新目录。');
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(warningText), false);
+
+    const trigger = ui.find(targetRow, 'agy-setting-externalWorkerTarget');
+    assert.ok(ui.collectText(trigger).includes('xhigh'), `${catalogSource}: trigger badge must retain saved effort`);
+    trigger.props.onClick();
+    tree = ui.renderSettings();
+    const effortPane = ui.find(tree, 'agy-external-effort-pane');
+    assert.ok(effortPane, `${catalogSource}: thinking effort pane must remain visible via fallbackCodexEfforts`);
+    assert.equal(ui.find(effortPane, 'agy-setting-externalWorkerEffort-xhigh')?.props['aria-selected'], true);
+    assert.ok(ui.find(effortPane, 'agy-setting-externalWorkerEffort-high'));
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(tree)), false);
+  }
+
+  // 1b. Deduplicates fallbackCodexEfforts when savedEffort === codexInfo.defaultEffort, and verifies English copy
+  {
+    const { ui } = buildSettingsHarness({
+      language: 'en',
+      workerTarget: 'codex::legacy-removed-model',
+      savedEffort: 'high',
+      codexCatalog: {
+        available: true,
+        source: 'codex-desktop',
+        catalogSource: 'app-server',
+        defaultModel: 'gpt-5.4',
+        defaultEffort: 'high',
+        models: [{ model: 'gpt-5.4', defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high', description: '' }] }]
+      }
+    });
+    await new Promise(r => setImmediate(r));
+    let tree = ui.renderSettings();
+    const drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
+    const warning = ui.find(drawer, 'agy-setting-externalWorkerTarget-warning');
+    assert.ok(warning);
+    assert.equal(ui.collectText(warning), 'Selected model is not in local configured Codex models; re-select or refresh catalog.');
+    ui.find(drawer, 'agy-setting-externalWorkerTarget').props.onClick();
+    tree = ui.renderSettings();
+    const effortPane = ui.find(tree, 'agy-external-effort-pane');
+    assert.ok(effortPane);
+    const highOpts = ui.findAll(effortPane, n => n.props?.['data-testid'] === 'agy-setting-externalWorkerEffort-high');
+    assert.equal(highOpts.length, 1, 'fallbackCodexEfforts must deduplicate identical savedEffort and defaultEffort');
+    assert.equal(/[\u4e00-\u9fff\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(drawer)), false);
+  }
+
+  // 2. Degraded 1-model fallback (catalogSource === 'config-toml'): NO false-positive warning, saved effort STILL preserved
+  {
+    const { ui } = buildSettingsHarness({
+      language: 'zh-CN',
+      workerTarget: 'codex::secondary-valid-model',
+      savedEffort: 'xhigh',
+      codexCatalog: {
+        available: true,
+        source: 'codex-cli',
+        catalogSource: 'config-toml',
+        defaultModel: 'gpt-5.4',
+        defaultEffort: 'medium',
+        models: [{ model: 'gpt-5.4', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }] }]
+      }
+    });
+    await new Promise(r => setImmediate(r));
+    let tree = ui.renderSettings();
+    const drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
+    assert.ok(drawer);
+    assert.equal(ui.find(drawer, 'agy-setting-externalWorkerTarget-warning'), null, 'config-toml fallback must NOT show false-positive unconfigured warning');
+    const trigger = ui.find(drawer, 'agy-setting-externalWorkerTarget');
+    assert.ok(ui.collectText(trigger).includes('xhigh'), 'Saved Codex effort must remain visible even under config-toml fallback');
+    trigger.props.onClick();
+    tree = ui.renderSettings();
+    const effortPane = ui.find(tree, 'agy-external-effort-pane');
+    assert.ok(effortPane);
+    assert.equal(ui.find(effortPane, 'agy-setting-externalWorkerEffort-xhigh')?.props['aria-selected'], true);
+    assert.ok(ui.find(effortPane, 'agy-setting-externalWorkerEffort-medium'));
+  }
+
+  // 3. codex::default never triggers unconfigured warning even if defaultModel is absent from catalog
+  {
+    const { ui } = buildSettingsHarness({
+      language: 'zh-CN',
+      workerTarget: 'codex::default',
+      savedEffort: 'xhigh',
+      codexCatalog: {
+        available: true,
+        source: 'codex-cli',
+        catalogSource: 'app-server',
+        defaultModel: 'custom-unlisted',
+        defaultEffort: 'high',
+        models: [{ model: 'gpt-5.4', defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high', description: '' }] }]
+      }
+    });
+    await new Promise(r => setImmediate(r));
+    let tree = ui.renderSettings();
+    const drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
+    assert.equal(ui.find(drawer, 'agy-setting-externalWorkerTarget-warning'), null, 'codex::default must never trigger unconfigured model warning');
+    const trigger = ui.find(drawer, 'agy-setting-externalWorkerTarget');
+    assert.ok(ui.collectText(trigger).includes('xhigh'), 'codex::default retains saved Codex effort via fallbackCodexEfforts');
+    trigger.props.onClick();
+    tree = ui.renderSettings();
+    const effortPane = ui.find(tree, 'agy-external-effort-pane');
+    assert.ok(effortPane);
+    assert.equal(ui.find(effortPane, 'agy-setting-externalWorkerEffort-xhigh')?.props['aria-selected'], true);
+  }
+
+  // 4. PR #255 CSS fix: .pt-enhance-meta sets flex:none so flex-direction:column parent does not inflate 220px vertical whitespace
+  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  assert.match(panelsSrc, /\.pt-enhance-meta\{[^}]*flex:none/);
+});
+
+test('PR #255: SubagentWorkspaceView merges live selectedSummary.phase while running and preserves selectedDetail phase otherwise', async () => {
+  let liveStatus = {
+    active: [{ sessionId: 'sub_phase_1', role: 'Live Worker', status: 'running', phase: 'tool', parentConversationId: 'conv-1' }],
+    recent: [],
+    totalActiveCount: 1,
+    totalRecentCount: 0
+  };
+  const detailRecord = {
+    sessionId: 'sub_phase_1',
+    parentConversationId: 'conv-1',
+    role: 'Live Worker',
+    status: 'running',
+    phase: 'starting',
+    turns: [{ prompt: 'Check live phase merge', steps: [] }]
+  };
+
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    externalWorkers: () => liveStatus,
+    externalWorkerDetail: id => (id === 'sub_phase_1' ? detailRecord : null),
+    getExternalWorkerStatus: async () => ({ ok: true, ...liveStatus }),
+    getExternalWorkerDetail: async id => ({ ok: true, session: id === 'sub_phase_1' ? detailRecord : null })
+  });
+
+  // 1. Live summary phase ('tool') immediately overrides stale detail phase ('starting') while running
+  let wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_phase_1' });
+  assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-live-status')).trim(), '正在执行工具…');
+
+  // 2. Live summary phase updates to 'thinking' without detail cache refresh
+  liveStatus = {
+    ...liveStatus,
+    active: [{ sessionId: 'sub_phase_1', role: 'Live Worker', status: 'running', phase: 'thinking', parentConversationId: 'conv-1' }]
+  };
+  wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_phase_1' });
+  assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-live-status')).trim(), '正在思考…');
+
+  // 3. When running summary omits own 'phase' property, detail's phase ('starting') is preserved
+  liveStatus = {
+    ...liveStatus,
+    active: [{ sessionId: 'sub_phase_1', role: 'Live Worker', status: 'running', parentConversationId: 'conv-1' }]
+  };
+  wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_phase_1' });
+  assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-live-status')).trim(), '正在启动…');
+
+  // 4. Once completed, summary phase is ignored and live status banner hides
+  liveStatus = {
+    active: [],
+    recent: [{ sessionId: 'sub_phase_1', role: 'Live Worker', status: 'completed', phase: 'tool', parentConversationId: 'conv-1' }],
+    totalActiveCount: 0,
+    totalRecentCount: 1
+  };
+  wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_phase_1' });
+  assert.equal(ui.find(wsTree, 'agy-subws-live-status'), null);
+});
+
+test('Overview charts fix sub-dollar cost sparkline, yearly heatmap future/peak bounds, project unpriced/other/time tooltips, distribution empty/unknown model, and range summaries', () => {
+  const day = 86_400_000;
+  const now = Date.now();
+
+  // 1. Sub-dollar cost sparkline scales to peak instead of clamping max to 1, and USD donut tip is formatted cleanly
+  {
+    const ui = createPanelHarness(null, { overviewRange: '24h', language: 'zh-CN', currency: 'USD', pricingMode: 'standard' });
+    const dash = {
+      requests: [
+        { id: 'c1', conversationId: 'cv1', projectName: 'p1', projectPath: '/work/p1', timestampMs: now - 10_000, model: 'Gemini 4 Neon (High)', inputTokens: 1000, cacheReadTokens: 0, outputTokens: 200, ttftMs: 1200, streamingMs: 1000, durationMs: 2200, costUsd: 0.01, status: 'success' },
+        { id: 'c2', conversationId: 'cv1', projectName: 'p1', projectPath: '/work/p1', timestampMs: now - 5_000, model: 'Gemini 4 Neon (High)', inputTokens: 1000, cacheReadTokens: 0, outputTokens: 200, ttftMs: 3600, streamingMs: 1000, durationMs: 4600, costUsd: 0.02, status: 'success' }
+      ]
+    };
+    const tree = ui.renderOverview(dash);
+    const metrics = ui.findAll(tree, n => n.props?.className === 'pt-card pt-metric');
+    assert.equal(metrics.length, 3);
+    // Sub-dollar cost sparkline scales to peak (y=4) instead of clamping max to 1
+    const costPoly = ui.findAll(metrics[2], n => n.type === 'polyline')[0];
+    assert.ok(costPoly?.props?.points.includes(',4'), `Expected sub-dollar cost sparkline peak at y=4, got: ${costPoly?.props?.points}`);
+    // Donut cost total tooltip uses formatted currency rather than raw IEEE-754 String(0.01 + 0.02)
+    const costDonutTotal = ui.find(tree, 'agy-distribution-cost-total');
+    assert.equal(costDonutTotal.props['data-pt-tip'], '$0.03');
+  }
+
+  // 2. Range summary labels for yesterday and 24h are distinct and accurate
+  {
+    const uiYest = createPanelHarness(null, { overviewRange: 'yesterday', language: 'zh-CN' });
+    const yestTree = uiYest.renderOverview({ requests: [] });
+    const yestSummary = uiYest.collectText(uiYest.find(yestTree, 'agy-range-summary'));
+    assert.match(yestSummary, /00:00 - 24:00$/);
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(yestSummary), false);
+
+    const ui24h = createPanelHarness(null, { overviewRange: '24h', language: 'zh-CN' });
+    const tree24h = ui24h.renderOverview({ requests: [] });
+    const summary24h = ui24h.collectText(ui24h.find(tree24h, 'agy-range-summary'));
+    assert.match(summary24h, /\d{2}:\d{2}\s*-\s*现在$/);
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(summary24h), false);
+    assert.notEqual(yestSummary, summary24h);
+  }
+
+  // 3. Yearly heatmap (>=365d) stops at today (no future dates) and scales max using visible window only
+  {
+    const ui = createPanelHarness(null, { overviewRange: 'all', language: 'zh-CN' });
+    const todayDate = new Date(now);
+    const todayStart = new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate()).getTime();
+    const todayTs = Math.max(todayStart, now - 1000);
+    const pad2 = v => String(v).padStart(2, '0');
+    const todayKey = `${todayDate.getFullYear()}-${pad2(todayDate.getMonth() + 1)}-${pad2(todayDate.getDate())}`;
+    const dash = {
+      requests: [
+        // Huge spike 420 days ago (outside visible 365+dow window)
+        { id: 'old-huge', conversationId: 'c0', timestampMs: now - 420 * day, model: 'Gemini 4 Neon', inputTokens: 10_000_000, cacheReadTokens: 0, outputTokens: 1_000_000, costUsd: 50, status: 'success' },
+        // Moderate usage today
+        { id: 'today-mod', conversationId: 'c1', timestampMs: todayTs, model: 'Gemini 4 Neon', inputTokens: 10_000, cacheReadTokens: 0, outputTokens: 1_000, costUsd: 0.05, status: 'success' }
+      ]
+    };
+    const tree = ui.renderOverview(dash);
+    const grid = ui.find(tree, 'agy-usage-heatmap');
+    const cells = ui.findAll(grid, n => n.props?.className === 'pt-heat-cell');
+    const lastCell = cells[cells.length - 1];
+    assert.ok(lastCell.props['data-pt-tip'].startsWith(`${todayKey}:`), `Last yearly heatmap cell should be today (${todayKey}), got: ${lastCell.props['data-pt-tip']}`);
+    // Today's cell should be max opacity (1) rather than diluted by 420-day-old spike
+    assert.equal(lastCell.props.style?.opacity, 1);
+  }
+
+  // 4. ProjectUsage: unpriced cost shows '-', selecting 6th project highlights '__other__', and 7d bucket tips include HH:MM
+  {
+    const ui = createPanelHarness(null, { overviewRange: 'weeklyQuota', language: 'zh-CN' });
+    const reqs = Array.from({ length: 6 }, (_, i) => ({
+      id: `p-${i}`,
+      conversationId: `pc-${i}`,
+      projectName: `proj${i}`,
+      projectPath: `/work/proj${i}`,
+      timestampMs: now - (i + 1) * 3600_000,
+      model: 'Custom Unpriced Model',
+      inputTokens: (6 - i) * 1000,
+      cacheReadTokens: 0,
+      outputTokens: 100,
+      costUsd: null,
+      status: 'success'
+    }));
+    let tree = ui.renderOverview({ requests: reqs });
+    // Project 7d bucket tooltips include time (HH:MM) when stepMs < 1 day
+    const heatCells = ui.findAll(ui.find(tree, 'agy-project-row-0'), n => n.props?.className === 'pt-project-heat-cell');
+    assert.ok(heatCells.some(c => /\d{2}\/\d{2} \d{2}:\d{2} - \d{2}\/\d{2} \d{2}:\d{2}/.test(c.props['data-pt-tip'] || '')));
+    // Selecting 6th project (index 5, collapsed into __other__) keeps __other__ undimmed
+    ui.find(tree, 'agy-project-row-5').props.onClick();
+    tree = ui.renderOverview({ requests: reqs });
+    const donut = ui.find(tree, 'agy-project-donut');
+    const otherSeg = ui.findAll(donut, n => n.type === 'circle' && n.props?.['data-project'] === '__other__')[0];
+    const topSeg = ui.findAll(donut, n => n.type === 'circle' && n.props?.['data-project'] === '/work/proj0')[0];
+    assert.equal(otherSeg.props['data-dim'], undefined);
+    assert.equal(topSeg.props['data-dim'], 'true');
+    // Switch ProjectUsage tab to cost -> unpriced projects show '-' instead of '$0.00'
+    const projectCard = ui.findAll(tree, n => n.type === 'section' && ui.collectText(n).includes('项目用量统计'))[0];
+    const costTabBtn = ui.findAll(projectCard, n => n.type === 'button' && ui.collectText(n).trim() === '费用')[0];
+    costTabBtn.props.onClick();
+    tree = ui.renderOverview({ requests: reqs });
+    assert.equal(ui.collectText(ui.find(tree, 'agy-project-donut-total')).trim(), '-');
+    const row0Text = ui.collectText(ui.find(tree, 'agy-project-row-0'));
+    assert.equal(row0Text.includes('$0.00'), false);
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(row0Text), false);
+  }
+
+  // 5. Distribution shows empty state for 0-token error-only requests & empty model id falls back to '未知模型'
+  {
+    const ui = createPanelHarness(null, { overviewRange: '24h', language: 'zh-CN' });
+    const tree = ui.renderOverview({
+      requests: [
+        { id: 'err-only', conversationId: 'ce1', timestampMs: now - 5_000, model: '', inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: null, status: 'error', error: '503' }
+      ]
+    });
+    assert.ok(ui.find(tree, 'agy-distribution-empty'));
+    assert.equal(ui.find(tree, 'agy-distribution-legend'), null);
+    assert.ok(ui.collectText(ui.find(tree, 'agy-model-statistics')).includes('未知模型'));
+  }
+});
+
+test('Overview and EventTable validate stale accountFilter, preserve alias/device names from i18n, and handle >130k requests without Math.min stack overflow', () => {
+  const now = Date.now();
+  // 1. Stale selected account falls back to 'all' instead of stranding Overview / EventTable at 0 requests
+  {
+    const ui = createPanelHarness(
+      {
+        activeId: 'a1',
+        accounts: [
+          { id: 'a1', email: 'alice@example.com', alias: 'Settings' },
+          { id: 'a2', email: 'bob@example.com', alias: 'Work' }
+        ]
+      },
+      { overviewRange: 'today', language: 'zh-CN', multiAccount: true }
+    );
+    const initialDash = {
+      activeAccountEmail: 'alice@example.com',
+      accountEmails: ['alice@example.com', 'bob@example.com', 'gone@example.com'],
+      devices: [
+        { deviceId: 'dev-1', deviceName: 'Settings', isLocal: true },
+        { deviceId: 'dev-2', deviceName: 'Overview', isLocal: false }
+      ],
+      requests: [
+        { id: 'r1', conversationId: 'c1', timestampMs: now - 5_000, model: 'Gemini 4 Neon', inputTokens: 100, cacheReadTokens: 0, outputTokens: 50, costUsd: 0.01, status: 'success', accountEmail: 'alice@example.com', deviceId: 'dev-1', deviceName: 'Settings' },
+        { id: 'r2', conversationId: 'c2', timestampMs: now - 4_000, model: 'Gemini 4 Neon', inputTokens: 100, cacheReadTokens: 0, outputTokens: 50, costUsd: 0.01, status: 'success', accountEmail: 'gone@example.com', deviceId: 'dev-2', deviceName: 'Overview' }
+      ]
+    };
+    let tree = ui.renderOverview(initialDash);
+    // Device names matching i18n keys ('Overview') are preserved instead of translated to '概览'
+    assert.equal(ui.collectText(ui.find(tree, 'agy-overview-device-filter-dev-2')).trim(), 'Overview');
+    // Manually select 'gone@example.com'
+    ui.find(tree, 'agy-overview-account-filter-gone@example.com').props.onClick();
+    tree = ui.renderOverview(initialDash);
+    assert.equal(ui.find(tree, 'agy-overview-account-filter-gone@example.com').props.selected, true);
+    // Account disappears (e.g., peer sync disabled): must fall back to 'all' and still show remaining requests
+    const shrunkDash = {
+      activeAccountEmail: 'alice@example.com',
+      accountEmails: ['alice@example.com', 'bob@example.com'],
+      requests: [initialDash.requests[0]]
+    };
+    tree = ui.renderOverview(shrunkDash);
+    assert.equal(ui.find(tree, 'agy-overview-account-filter-all').props.selected, true);
+    assert.ok(ui.find(tree, 'agy-model-statistics'));
+
+    // EventTable preserves device names from i18n and falls back to 'all' when selected account disappears
+    let evTree = ui.renderEventTable(initialDash, false);
+    assert.equal(ui.collectText(ui.find(evTree, 'agy-device-filter-dev-2')).trim(), 'Overview');
+    ui.find(evTree, 'agy-account-filter-gone@example.com').props.onClick();
+    evTree = ui.renderEventTable(initialDash, false);
+    assert.equal(ui.find(evTree, 'agy-account-filter-gone@example.com').props.selected, true);
+    evTree = ui.renderEventTable(shrunkDash, false);
+    assert.equal(ui.find(evTree, 'agy-account-filter-all').props.selected, true);
+    assert.ok(ui.collectText(ui.find(evTree, 'agy-requests-table')).includes('Gemini 4 Neon'));
+  }
+
+  // 2. Huge request array (>130k) does not throw RangeError in oldestTimestamp calculation
+  {
+    const ui = createPanelHarness(null, { overviewRange: 'today', language: 'zh-CN' });
+    const huge = new Array(130_000);
+    const oldTs = now - 10 * 86_400_000;
+    for (let i = 0; i < huge.length; i++) {
+      huge[i] = { id: `h-${i}`, conversationId: 'ch', timestampMs: oldTs + i, model: 'Gemini 4 Neon', inputTokens: 1, cacheReadTokens: 0, outputTokens: 1, costUsd: 0, status: 'success' };
+    }
+    assert.doesNotThrow(() => ui.renderOverview({ requests: huge }));
+  }
 });

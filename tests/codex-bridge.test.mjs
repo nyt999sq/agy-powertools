@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   buildCodexChildEnv,
   buildCodexResumeCommand,
@@ -20,9 +21,7 @@ import {
   readCodexDesktopEnabledEfforts,
   readCodexModelsCache,
   readCodexRolloutContext,
-  runCodexAppServer,
-  runCodexExec,
-  runCodexTurn
+  runCodexExec
 } from '../lib/codex-bridge.mjs';
 
 function makeTempDir(prefix = 'agy-codex-test-') {
@@ -337,6 +336,7 @@ test('detectCodexBinary and listCodexModels surface an actionable status when Wi
     }
   });
   assert.equal(blockedModels.available, false);
+  assert.equal(blockedModels.catalogSource, '');
   assert.equal(blockedModels.hasCodexHome, true);
   assert.equal(blockedModels.statusCode, 'windows-store-access-denied');
   assert.equal(blockedModels.blockedPath, msixExe);
@@ -420,7 +420,118 @@ test('readCodexConfigDefaults reads only top-level model, model_reasoning_effort
   assert.equal(JSON.stringify(parsed).includes('secret.example.com'), false);
 });
 
-test('listCodexModels queries app-server JSON-RPC over stdio preserving exact case-sensitive slugs, dynamic reasoning efforts, scrubbed env, and 60s cache', async () => {
+test('readCodexDesktopEnabledEfforts reads the desktop table only and preserves valid single-line efforts', () => {
+  const codexHome = join('custom', 'codex');
+  const opts = {
+    env: { CODEX_HOME: codexHome },
+    existsFn: path => path === join(codexHome, 'config.toml'),
+    readFileFn: () => [
+      '\uFEFFenabled-reasoning-efforts = ["top-level"]',
+      '[desktop.other]',
+      'enabled-reasoning-efforts = ["nested"]',
+      '[desktop] # desktop options',
+      `enabled-reasoning-efforts = ["low", 'high', "low", "with space", 42, ""]`,
+      '[other]',
+      'enabled-reasoning-efforts = ["other"]'
+    ].join('\r\n')
+  };
+  assert.deepEqual(readCodexDesktopEnabledEfforts(opts), ['low', 'high']);
+});
+
+test('readCodexDesktopEnabledEfforts supports multiline arrays and rejects missing, unreadable, or broken values', () => {
+  const opts = { env: {}, existsFn: () => true };
+  for (const close of ['"xhigh", ] # close', '"xhigh",\n] # close']) {
+    const content = [
+      '\uFEFF[desktop]',
+      'enabled-reasoning-efforts = [ # open',
+      '  "low", # a comment with a ] and ,',
+      '  "invalid,]#effort",',
+      "  'low',",
+      close
+    ].join('\n');
+    assert.deepEqual(readCodexDesktopEnabledEfforts({ ...opts, readFileFn: () => content }), ['low', 'xhigh']);
+  }
+
+  for (const content of [
+    '[other]\nenabled-reasoning-efforts = ["high"]',
+    '[desktop]\nenabled-reasoning-efforts = "high"',
+    '[desktop]\nenabled-reasoning-efforts = ["low" "high"]',
+    '[desktop]\nenabled-reasoning-efforts = ["low\n"]',
+    '[desktop]\nenabled-reasoning-efforts = [\n"low",\n[other]\n"high"]'
+  ]) {
+    assert.deepEqual(readCodexDesktopEnabledEfforts({ ...opts, readFileFn: () => content }), []);
+  }
+  assert.deepEqual(readCodexDesktopEnabledEfforts({ ...opts, existsFn: () => false }), []);
+  assert.deepEqual(readCodexDesktopEnabledEfforts({
+    ...opts,
+    readFileFn: () => { throw new Error('unreadable'); }
+  }), []);
+});
+
+test('readCodexModelsCache normalizes all supported JSON shapes and filters hidden and duplicate entries', () => {
+  const entries = [
+    null,
+    { slug: 'hidden-flag', hidden: true },
+    { slug: 'hidden-by-visibility', visibility: 'hide' },
+    { slug: 'also-hidden', visibility: 'hidden' },
+    { slug: 'Custom', display_name: 'First', visibility: 'list' },
+    { id: 'Custom', displayName: 'Duplicate' },
+    { model: 'custom' },
+    { slug: '-invalid' }
+  ];
+  const opts = { env: {}, existsFn: () => true };
+  for (const data of [{ models: entries }, { data: entries }, entries]) {
+    const result = readCodexModelsCache({ ...opts, readFileFn: () => JSON.stringify(data) });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.models.map(m => [m.model, m.displayName]), [['Custom', 'First'], ['custom', 'custom']]);
+  }
+  for (const raw of ['{"models":', '{"models":[]}', '{"models":[{"slug":"hidden","hidden":true}]}']) {
+    assert.deepEqual(readCodexModelsCache({ ...opts, readFileFn: () => raw }), { ok: false, models: [] });
+  }
+});
+
+test('readCodexModelsCache enforces the 4 MiB limit before and after reading', () => {
+  const tmp = makeTempDir('agy-codex-cache-cap-');
+  try {
+    const cachePath = join(tmp.dir, 'models_cache.json');
+    const maxBytes = 4 * 1024 * 1024;
+    const json = '[{"slug":"model"}]';
+    const atLimit = json.padEnd(maxBytes);
+    const overLimit = atLimit + ' ';
+    const empty = { ok: false, models: [] };
+    const opts = { env: { CODEX_HOME: tmp.dir } };
+
+    assert.deepEqual(readCodexModelsCache(opts), empty);
+    writeFileSync(cachePath, atLimit);
+    assert.equal(readCodexModelsCache(opts).ok, true);
+    writeFileSync(cachePath, overLimit);
+    assert.deepEqual(readCodexModelsCache(opts), empty);
+
+    let reads = 0;
+    const readFileFn = () => { reads += 1; return json; };
+    const statFn = path => {
+      assert.equal(path, cachePath);
+      return { size: maxBytes + 1 };
+    };
+    assert.deepEqual(readCodexModelsCache({ ...opts, readFileFn, statFn }), empty);
+    assert.deepEqual(readCodexModelsCache({
+      ...opts,
+      readFileFn,
+      statFn: () => { throw new Error('stat failed'); }
+    }), empty);
+    assert.equal(reads, 0);
+
+    const mockOpts = { ...opts, existsFn: () => true };
+    assert.equal(readCodexModelsCache({ ...mockOpts, readFileFn }).ok, true);
+    assert.deepEqual(readCodexModelsCache({ ...mockOpts, readFileFn: () => overLimit }), empty);
+    const multibyte = JSON.stringify([{ slug: 'model', description: 'é'.repeat(maxBytes / 2) }]);
+    assert.deepEqual(readCodexModelsCache({ ...mockOpts, readFileFn: () => multibyte }), empty);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('listCodexModels queries app-server JSON-RPC over stdio preserving exact case-sensitive slugs, dynamic reasoning efforts, scrubbed env, and the full cache TTL', async () => {
   clearCodexCaches();
   const tmp = makeTempDir('agy-codex-appserver-');
   try {
@@ -544,6 +655,7 @@ test('listCodexModels queries app-server JSON-RPC over stdio preserving exact ca
     assert.equal(res.available, true);
     assert.equal(res.version, '0.171.0');
     assert.equal(res.source, 'codex-desktop');
+    assert.equal(res.catalogSource, 'app-server');
     assert.equal(res.defaultModel, 'cpa/GPT-6.2-Astra');
     assert.equal(res.defaultEffort, 'ultra');
     assert.equal(res.defaultContextWindow, 500000);
@@ -571,7 +683,7 @@ test('listCodexModels queries app-server JSON-RPC over stdio preserving exact ca
     assert.equal(envRecorded.noColor, '1');
     assert.equal(spawnCount, 1);
 
-    // Cached within 60s
+    // Cached within the full TTL.
     clock += CODEX_MODELS_CACHE_TTL_MS - 1000;
     const cached = await listCodexModels({
       home: tmp.dir,
@@ -581,6 +693,7 @@ test('listCodexModels queries app-server JSON-RPC over stdio preserving exact ca
       detectFn: async () => ({ available: true, path: fakeBin, version: '0.171.0', source: 'codex-desktop', fromPath: false, hasCodexHome: true })
     });
     assert.equal(cached.models.length, 3);
+    assert.equal(cached.catalogSource, 'app-server');
     assert.equal(spawnCount, 1);
 
     // force: true refreshes
@@ -635,9 +748,15 @@ test('listCodexModels falls back to debug models and then config.toml static def
     `, 'utf8');
 
     const fakeBin = join(tmp.dir, 'codex-fallback');
+    const codexHome = join(tmp.dir, '.codex');
+    const env = { ...process.env, CODEX_HOME: codexHome };
+    const cachePath = join(codexHome, 'models_cache.json');
+    mkdirSync(codexHome);
+    writeFileSync(cachePath, JSON.stringify({ models: [{ slug: 'cached-model' }] }));
     const fallbackRes = await listCodexModels({
       force: true,
       home: tmp.dir,
+      env,
       spawnFn: makeFakeSpawnForNodeScript(failingScript, fakeBin),
       detectFn: async () => ({
         available: true,
@@ -650,6 +769,7 @@ test('listCodexModels falls back to debug models and then config.toml static def
     });
 
     assert.equal(fallbackRes.available, true);
+    assert.equal(fallbackRes.catalogSource, 'debug-models');
     assert.equal(fallbackRes.models.length, 1);
     assert.equal(fallbackRes.models[0].model, 'cpa/gpt-6.2-astra');
     assert.equal(fallbackRes.models[0].displayName, 'GPT-6.2-Astra');
@@ -660,18 +780,20 @@ test('listCodexModels falls back to debug models and then config.toml static def
     );
     assert.equal(fallbackRes.models[0].contextWindow, 500000);
 
-    // Both dynamic calls fail -> static fallback from ~/.codex/config.toml
-    mkdirSync(join(tmp.dir, '.codex'), { recursive: true });
-    writeFileSync(
-      join(tmp.dir, '.codex', 'config.toml'),
-      'model = "cpa/Custom-Static-Model"\nmodel_reasoning_effort = "max"\nmodel_context_window = 300000\n',
-      'utf8'
-    );
+    rmSync(cachePath);
+    writeFileSync(join(codexHome, 'config.toml'), [
+      'model = "cpa/Custom-Static-Model"',
+      'model_reasoning_effort = "max"',
+      'model_context_window = 300000',
+      '[desktop]',
+      'enabled-reasoning-efforts = ["low", "max"]'
+    ].join('\n'));
     const deadScript = join(tmp.dir, 'dead.mjs');
     writeFileSync(deadScript, 'process.exit(1);', 'utf8');
     const staticRes = await listCodexModels({
       force: true,
       home: tmp.dir,
+      env,
       spawnFn: makeFakeSpawnForNodeScript(deadScript, fakeBin),
       detectFn: async () => ({
         available: true,
@@ -683,12 +805,94 @@ test('listCodexModels falls back to debug models and then config.toml static def
       })
     });
     assert.equal(staticRes.available, true);
+    assert.equal(staticRes.catalogSource, 'config-toml');
     assert.equal(staticRes.defaultModel, 'cpa/Custom-Static-Model');
     assert.equal(staticRes.defaultEffort, 'max');
     assert.equal(staticRes.defaultContextWindow, 300000);
     assert.equal(staticRes.models.length, 1);
     assert.equal(staticRes.models[0].model, 'cpa/Custom-Static-Model');
     assert.equal(staticRes.models[0].isDefault, true);
+    assert.deepEqual(staticRes.models[0].supportedReasoningEfforts, [
+      { reasoningEffort: 'low', description: '' },
+      { reasoningEffort: 'max', description: '' }
+    ]);
+  } finally {
+    tmp.clean();
+  }
+});
+
+test('listCodexModels refreshes a config fallback after 15s and uses the full TTL for models_cache.json', async () => {
+  clearCodexCaches();
+  const tmp = makeTempDir('agy-codex-local-catalog-');
+  try {
+    const cachePath = join(tmp.dir, 'models_cache.json');
+    writeFileSync(join(tmp.dir, 'config.toml'), [
+      'model = "Custom"',
+      'model_reasoning_effort = "max"',
+      '[desktop]',
+      'enabled-reasoning-efforts = ["low", "high", "low"]'
+    ].join('\n'));
+
+    let clock = 100_000;
+    let appServerCalls = 0;
+    let debugCalls = 0;
+    let statCalls = 0;
+    const opts = {
+      env: { CODEX_HOME: tmp.dir },
+      now: () => clock,
+      detectFn: async () => ({ available: true, path: 'fake-codex' }),
+      spawnFn: () => {
+        appServerCalls += 1;
+        throw new Error('app-server unavailable');
+      },
+      execFn: async (_path, args) => {
+        assert.deepEqual(args, ['debug', 'models']);
+        debugCalls += 1;
+        return { ok: false };
+      },
+      statFn: path => {
+        assert.equal(path, cachePath);
+        statCalls += 1;
+        return statSync(path);
+      }
+    };
+
+    const degraded = await listCodexModels(opts);
+    assert.equal(degraded.catalogSource, 'config-toml');
+    assert.deepEqual(degraded.models[0].supportedReasoningEfforts, [
+      { reasoningEffort: 'max', description: '' },
+      { reasoningEffort: 'low', description: '' },
+      { reasoningEffort: 'high', description: '' }
+    ]);
+    assert.equal(statCalls, 0);
+
+    writeFileSync(cachePath, JSON.stringify({ models: [
+      { slug: 'Custom', supported_reasoning_levels: [{ effort: 'ultra', description: 'From local catalog' }] },
+      { slug: 'Other' }
+    ] }));
+    clock += 14_999;
+    assert.deepEqual(await listCodexModels(opts), degraded);
+    assert.equal(debugCalls, 1);
+
+    clock += 1;
+    const healthy = await listCodexModels(opts);
+    assert.equal(healthy.catalogSource, 'models-cache');
+    assert.deepEqual(healthy.models.map(m => m.model), ['Custom', 'Other']);
+    assert.deepEqual(healthy.models[0].supportedReasoningEfforts, [
+      { reasoningEffort: 'ultra', description: 'From local catalog' }
+    ]);
+    assert.equal(statCalls, 1);
+    assert.equal(appServerCalls, 2);
+    assert.equal(debugCalls, 2);
+
+    rmSync(cachePath);
+    clock += CODEX_MODELS_CACHE_TTL_MS - 1;
+    assert.deepEqual(await listCodexModels(opts), healthy);
+    assert.equal(debugCalls, 2);
+
+    clock += 1;
+    assert.deepEqual(await listCodexModels(opts), degraded);
+    assert.equal(debugCalls, 3);
   } finally {
     tmp.clean();
   }
@@ -1284,6 +1488,44 @@ test('runCodexExec reads live rollout token_count across multi-step execution an
   }
 });
 
+test('runCodexExec abort settles after exit even if stdout and stderr stay open', { timeout: 3000 }, async () => {
+  const controller = new AbortController();
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.exitCode = null;
+  child.kill = signal => child.emit('exit', null, signal);
+  const result = runCodexExec({
+    binPath: 'fake-codex',
+    prompt: 'wait for abort',
+    signal: controller.signal,
+    spawnFn: (_bin, _args, options) => {
+      assert.equal(options.detached, process.platform !== 'win32');
+      return child;
+    }
+  });
+  const keepAlive = setTimeout(() => {}, 2000);
+  try {
+    controller.abort();
+    await assert.rejects(result, { name: 'AbortError' });
+    assert.equal(child.stdout.destroyed, true);
+    assert.equal(child.stderr.destroyed, true);
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});
+
+test('runCodexExec consumes trailing stdout after a normal exit', async () => {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  const result = runCodexExec({ binPath: 'fake-codex', prompt: 'finish', spawnFn: () => child });
+  child.emit('exit', 0, null);
+  await delay(10);
+  child.stdout.end(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Trailing reply' } }));
+  child.emit('close', 0);
+  assert.equal((await result).text, 'Trailing reply');
+});
+
 test('runCodexExec inactivity watchdog keeps active streaming runs alive past idleTimeoutMs and terminates genuinely stalled runs', async () => {
   const tmp = makeTempDir('agy-codex-idle-');
   try {
@@ -1349,397 +1591,145 @@ test('runCodexExec inactivity watchdog keeps active streaming runs alive past id
   }
 });
 
-test('runCodexAppServer streams deltas, tracks delta usage/compaction/cacheHit, preserves hooks on disableExtras, handles ephemeral/outputSchema/fork/unarchive', async () => {
-  const tmp = makeTempDir('agy-codex-app-server-');
+test('listCodexModels escalates app-server SIGTERM to SIGKILL after timeout when child ignores SIGTERM', async () => {
+  clearCodexCaches();
+  const tmp = makeTempDir('agy-codex-sigkill-');
+  let keepAlive = null;
   try {
-    const ws = join(tmp.dir, 'workspace');
-    mkdirSync(ws, { recursive: true });
-    const mockScript = join(tmp.dir, 'mock-app-server.mjs');
-    const fakeBin = join(tmp.dir, 'codex');
-
-    writeFileSync(mockScript, `
-      import { createInterface } from 'node:readline';
-      const args = process.argv.slice(2);
-      const mode = process.env.MOCK_MODE || 'normal';
-      const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n');
-      const rl = createInterface({ input: process.stdin });
-      let seenArchivedOnce = false;
-      const recorded = { args, requests: [] };
-
-      rl.on('line', raw => {
-        const line = raw.trim();
-        if (!line) return;
-        let msg;
-        try { msg = JSON.parse(line); } catch { return; }
-        if (msg.method && Object.hasOwn(msg, 'id')) {
-          recorded.requests.push({ method: msg.method, params: msg.params });
-          if (msg.method === 'initialize') {
-            if (mode === 'unsupported-init') {
-              send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found: initialize' } });
-              return;
+    const signals = [];
+    const fakeBin = join(tmp.dir, 'codex-stub');
+    const res = await listCodexModels({
+      force: true,
+      home: tmp.dir,
+      timeoutMs: 30,
+      spawnFn: (_bin, args) => {
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.stdin = new PassThrough();
+        child.exitCode = null;
+        child.signalCode = null;
+        child.killed = false;
+        if (args[0] === 'app-server') {
+          // Keep a ref'd handle simulating a live hung OS process so Node 22 does not exit before unref'd timeoutTimer fires.
+          keepAlive = setTimeout(() => {}, 10_000);
+          child.kill = sig => {
+            signals.push(sig);
+            child.killed = true;
+            if (sig === 'SIGKILL') {
+              clearTimeout(keepAlive);
+              keepAlive = null;
+              child.signalCode = sig;
+              child.emit('exit', null, sig);
+              child.emit('close', null, sig);
             }
-            send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex-mock', version: '0.172.0' } } });
-            return;
-          }
-          if (msg.method === 'thread/start') {
-            const badSandbox = mode === 'policy-violation';
-            send({
-              jsonrpc: '2.0',
-              id: msg.id,
-              result: {
-                thread: { id: 'thr_app_001' },
-                cwd: msg.params.cwd,
-                approvalPolicy: badSandbox ? 'on-request' : 'never',
-                sandbox: badSandbox ? { type: 'dangerFullAccess' } : { type: msg.params.sandbox === 'workspace-write' ? 'workspaceWrite' : 'readOnly' },
-                model: msg.params.model || 'gpt-6.2-sol',
-                reasoningEffort: msg.params.reasoningEffort || 'high'
-              }
-            });
-            return;
-          }
-          if (msg.method === 'thread/fork') {
-            send({
-              jsonrpc: '2.0',
-              id: msg.id,
-              result: {
-                thread: { id: 'thr_forked_002' },
-                cwd: msg.params.cwd,
-                approvalPolicy: 'never',
-                sandbox: { type: 'readOnly' },
-                model: msg.params.model || 'gpt-6.2-sol',
-                reasoningEffort: 'medium'
-              }
-            });
-            return;
-          }
-          if (msg.method === 'thread/resume') {
-            if (mode === 'archived-resume' && !seenArchivedOnce) {
-              seenArchivedOnce = true;
-              send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'session ' + msg.params.threadId + ' is archived; run codex unarchive' } });
-              return;
-            }
-            send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: {
-              threadId: msg.params.threadId, turnId: 'previous_turn',
-              tokenUsage: {
-                last: { inputTokens: 400, cachedInputTokens: 100, outputTokens: 5, totalTokens: 405 },
-                total: { inputTokens: 9000, cachedInputTokens: 4000, outputTokens: 100, totalTokens: 9100 }
-              }
-            } });
-            send({
-              jsonrpc: '2.0',
-              id: msg.id,
-              result: {
-                thread: { id: msg.params.threadId },
-                cwd: msg.params.cwd,
-                approvalPolicy: 'never',
-                sandbox: { type: 'readOnly' },
-                model: 'gpt-6.2-sol',
-                reasoningEffort: 'high'
-              }
-            });
-            return;
-          }
-          if (msg.method === 'thread/unarchive') {
-            send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
-            return;
-          }
-          if (msg.method === 'turn/start') {
-            const tid = msg.params.threadId;
-            const turnId = 'turn_001';
-            const startMessages = [
-              { jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } },
-              { jsonrpc: '2.0', method: 'turn/started', params: { threadId: tid, turnId } }
-            ];
-            if (mode === 'reroute' || mode === 'reroute-strict') {
-              startMessages.push({ jsonrpc: '2.0', method: 'model/rerouted', params: { threadId: tid, turnId, fromModel: 'gpt-6.2-astra', toModel: 'gpt-6.2-sol', reason: 'capacity' } });
-            }
-            // Deliver the start response and immediate notifications in one write.
-            process.stdout.write(startMessages.map(message => JSON.stringify(message) + '\\n').join(''));
-            if (mode === 'reroute-strict') return;
-
-            if (mode === 'post-start-fail') {
-              setTimeout(() => {
-                send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: tid, turnId, turn: { id: turnId, status: 'failed', error: { message: 'boom after start' } } } });
-              }, 15);
-              return;
-            }
-
-            setTimeout(() => {
-              send({ jsonrpc: '2.0', method: 'item/started', params: { threadId: tid, turnId, item: { id: 'rs_1', type: 'reasoning' } } });
-              send({ jsonrpc: '2.0', method: 'item/reasoning/textDelta', params: { threadId: tid, turnId, itemId: 'rs_1', delta: 'Inspecting files...' } });
-              send({ jsonrpc: '2.0', method: 'item/started', params: { threadId: tid, turnId, item: { id: 'cmd_1', type: 'commandExecution', command: '/bin/zsh -lc "npm test"' } } });
-              send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: tid, turnId, item: { id: 'cmd_1', type: 'commandExecution', command: '/bin/zsh -lc "npm test"', exitCode: 0, aggregatedOutput: 'PASS', durationMs: 42 } } });
-              send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: tid, turnId, item: { id: 'fc_1', type: 'fileChange', changes: [{ path: 'src/app.js', diff: '@@ -1 +1,2 @@\\n-old\\n+new\\n+extra' }] } } });
-              const last = { inputTokens: 10000, cachedInputTokens: 6000, outputTokens: 120, totalTokens: 10120 };
-              const total = mode === 'archived-resume'
-                ? { inputTokens: 20000, cachedInputTokens: 10500, outputTokens: 260, totalTokens: 20260 }
-                : last;
-              send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId: tid, turnId, tokenUsage: { modelContextWindow: 258400, last, total } } });
-              send({ jsonrpc: '2.0', method: 'thread/compacted', params: { threadId: tid, turnId } });
-              // Commentary item must NOT become finalText; final_answer item MUST become finalText
-              send({ jsonrpc: '2.0', method: 'item/started', params: { threadId: tid, turnId, item: { id: 'msg_comment', type: 'agentMessage', phase: 'commentary' } } });
-              send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: tid, turnId, itemId: 'msg_comment', delta: 'Checking partial note' } });
-              send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: tid, turnId, item: { id: 'msg_comment', type: 'agentMessage', phase: 'commentary', text: 'Checking partial note' } } });
-              send({ jsonrpc: '2.0', method: 'item/started', params: { threadId: tid, turnId, item: { id: 'msg_final', type: 'agentMessage', phase: 'final_answer' } } });
-              send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: tid, turnId, itemId: 'msg_final', delta: JSON.stringify(recorded) } });
-              send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: tid, turnId, item: { id: 'msg_final', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(recorded) } } });
-              send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: tid, turnId, turn: { id: turnId, status: 'completed' } } });
-            }, 20);
-            return;
-          }
-          if (msg.method === 'turn/interrupt' || msg.method === 'thread/unsubscribe') {
-            send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
-            return;
-          }
+          };
+        } else {
+          // debug models probe fails immediately
+          setImmediate(() => {
+            child.exitCode = 1;
+            child.emit('close', 1);
+          });
         }
-      });
-    `, 'utf8');
-
-    const updates = [];
-    const schema = { type: 'object', properties: { status: { type: 'string' } }, required: ['status'] };
-    const res = await runCodexAppServer({
-      binPath: fakeBin,
-      prompt: 'Inspect repo',
-      cwd: ws,
-      permission: 'workspace-write',
-      model: 'gpt-6.2-sol',
-      reasoningEffort: 'high',
-      ephemeral: true,
-      disableExtras: true,
-      outputSchema: schema,
-      streamThrottleMs: 0,
-      spawnFn: makeFakeSpawnForNodeScript(mockScript, fakeBin),
-      onStepUpdate: snap => updates.push(snap)
+        return child;
+      },
+      detectFn: async () => ({
+        available: true,
+        path: fakeBin,
+        version: '0.171.0',
+        source: 'codex-cli',
+        fromPath: true,
+        hasCodexHome: false
+      })
     });
-
-    assert.equal(res.ok, true);
-    assert.equal(res.transport, 'app-server');
-    assert.equal(res.ephemeral, true);
-    assert.equal(res.resumeCommand, '');
-    assert.equal(res.compacted, true);
-    assert.equal(res.compactionCount, 1);
-    assert.equal(res.codexContextWindow.usedTokens, 10000);
-    assert.equal(res.codexContextWindow.maxTokens, 258400);
-    assert.equal(res.codexContextWindow.cacheHitPercent, 60);
-    assert.equal(res.firstRequestCacheHitRate, 0.6);
-    assert.equal(res.touchedFiles.length, 1);
-    assert.equal(res.touchedFiles[0].path, 'src/app.js');
-    assert.equal(res.touchedFiles[0].added, 2);
-    assert.equal(res.touchedFiles[0].removed, 1);
-    assert.ok(updates.some(u => u.activeAction && u.activeAction.includes('npm test')), 'live activeAction streamed');
-    assert.ok(!res.text.includes('Checking partial note'), 'commentary message must not overwrite finalText');
-
-    const recorded = JSON.parse(res.text);
-    assert.ok(recorded.args.includes('features.apps=false'));
-    assert.ok(recorded.args.includes('features.multi_agent=false'));
-    assert.equal(recorded.args.some(a => /features\.(?:codex_)?hooks=false/.test(a)), false, 'disableExtras must preserve hooks');
-    const startReq = recorded.requests.find(r => r.method === 'thread/start');
-    assert.equal(startReq.params.ephemeral, true);
-    assert.equal(startReq.params.approvalPolicy, 'never');
-    const turnReq = recorded.requests.find(r => r.method === 'turn/start');
-    assert.deepEqual(turnReq.params.outputSchema, schema);
-
-    // Fork test
-    const forkRes = await runCodexAppServer({
-      binPath: fakeBin,
-      prompt: 'Branch off',
-      cwd: ws,
-      forkFromThreadId: 'thr_app_001',
-      ephemeral: false,
-      spawnFn: makeFakeSpawnForNodeScript(mockScript, fakeBin)
-    });
-    assert.equal(forkRes.threadId, 'thr_forked_002');
-    assert.match(forkRes.resumeCommand, /resume thr_forked_002/);
-
-    // Archived thread auto-unarchive retry test
-    const archivedRes = await runCodexAppServer({
-      binPath: fakeBin,
-      prompt: 'Resume archived',
-      cwd: ws,
-      sessionId: 'thr_archived_009',
-      env: { ...process.env, MOCK_MODE: 'archived-resume' },
-      spawnFn: makeFakeSpawnForNodeScript(mockScript, fakeBin)
-    });
-    const archivedRecorded = JSON.parse(archivedRes.text);
-    assert.ok(archivedRecorded.requests.some(r => r.method === 'thread/unarchive'));
-    assert.equal(archivedRes.threadId, 'thr_archived_009');
-    assert.deepEqual(archivedRes.usage, {
-      inputTokens: 11000, cachedInputTokens: 6500, outputTokens: 160, reasoningTokens: 0, totalTokens: 11160
-    }, 'resume replay supplies only the baseline for the current turn');
-    assert.equal(archivedRes.firstRequestCacheHitRate, 0.6);
-
-    // Reroute default (transparent warning) vs strictModel: true (hard fail)
-    const reroutedRes = await runCodexAppServer({
-      binPath: fakeBin,
-      prompt: 'Allow reroute',
-      cwd: ws,
-      model: 'gpt-6.2-astra',
-      strictModel: false,
-      env: { ...process.env, MOCK_MODE: 'reroute' },
-      spawnFn: makeFakeSpawnForNodeScript(mockScript, fakeBin)
-    });
-    assert.equal(reroutedRes.ok, true);
-    assert.equal(reroutedRes.rerouted, true);
-    assert.equal(reroutedRes.reroutedFrom, 'gpt-6.2-astra');
-    assert.equal(reroutedRes.actualModel, 'gpt-6.2-sol');
-    assert.ok(reroutedRes.warnings.some(w => /rerouted/i.test(w)));
-
-    await assert.rejects(
-      () => runCodexAppServer({
-        binPath: fakeBin,
-        prompt: 'Reject reroute',
-        cwd: ws,
-        model: 'gpt-6.2-astra',
-        strictModel: true,
-        env: { ...process.env, MOCK_MODE: 'reroute-strict' },
-        spawnFn: makeFakeSpawnForNodeScript(mockScript, fakeBin)
-      }),
-      err => err.code === 'model-rerouted'
-    );
-
-    // Policy violation fails closed and runCodexTurn NEVER falls back to exec
-    let execCalledOnPolicyViolation = false;
-    await assert.rejects(
-      () => runCodexTurn({
-        binPath: fakeBin,
-        prompt: 'Policy fail',
-        cwd: ws,
-        permission: 'read-only',
-        env: { ...process.env, MOCK_MODE: 'policy-violation' },
-        spawnFn: makeFakeSpawnForNodeScript(mockScript, fakeBin),
-        runExecFn: async () => { execCalledOnPolicyViolation = true; return { ok: true }; }
-      }),
-      err => err.code === 'policy-violation'
-    );
-    assert.equal(execCalledOnPolicyViolation, false, 'policy-violation must never fall back to exec');
-
-    // Post-turn/start failure NEVER falls back to exec
-    let execCalledPostStart = false;
-    await assert.rejects(
-      () => runCodexTurn({
-        binPath: fakeBin,
-        prompt: 'Fail mid turn',
-        cwd: ws,
-        env: { ...process.env, MOCK_MODE: 'post-start-fail' },
-        spawnFn: makeFakeSpawnForNodeScript(mockScript, fakeBin),
-        runExecFn: async () => { execCalledPostStart = true; return { ok: true }; }
-      }),
-      err => err.code === 'codex-turn-failed'
-    );
-    assert.equal(execCalledPostStart, false, 'post-turn/start failure must never retry via exec');
-
-    // Pre-turn/start unsupported RPC DOES fall back cleanly to exec
-    let execFallbackArgs = null;
-    const fallbackRes = await runCodexTurn({
-      binPath: fakeBin,
-      prompt: 'Fallback on old codex',
-      cwd: ws,
-      env: { ...process.env, MOCK_MODE: 'unsupported-init' },
-      spawnFn: makeFakeSpawnForNodeScript(mockScript, fakeBin),
-      runExecFn: async opts => {
-        execFallbackArgs = opts;
-        return { ok: true, transport: 'exec', text: 'via-exec', threadId: 'thr_exec_1' };
-      }
-    });
-    assert.equal(fallbackRes.ok, true);
-    assert.equal(fallbackRes.transport, 'exec');
-    assert.equal(fallbackRes.text, 'via-exec');
-    assert.equal(execFallbackArgs.prompt, 'Fallback on old codex');
+    assert.equal(res.available, true);
+    assert.deepEqual(signals, ['SIGTERM']);
+    await new Promise(r => setTimeout(r, 320));
+    assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
   } finally {
+    if (keepAlive) clearTimeout(keepAlive);
     tmp.clean();
   }
 });
 
-test('listCodexModels falls back to local models_cache.json and config.toml [desktop] enabled-reasoning-efforts when live probes fail', async () => {
-  clearCodexCaches();
-  const tmp = makeTempDir('agy-codex-models-cache-');
-  try {
-    const codexHome = join(tmp.dir, '.codex');
-    mkdirSync(codexHome, { recursive: true });
-    writeFileSync(join(codexHome, 'config.toml'), [
-      'model = "gpt-6.2-sol"',
-      'model_reasoning_effort = "high"',
-      '',
-      '[desktop]',
-      'enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]'
-    ].join('\n'), 'utf8');
-    writeFileSync(join(codexHome, 'models_cache.json'), JSON.stringify({
-      models: [
-        {
-          slug: 'gpt-6.2-sol',
-          display_name: 'GPT-6.2-Sol',
-          visibility: 'list',
-          default_reasoning_level: 'low',
-          supported_reasoning_levels: [
-            { effort: 'low', description: 'Fast' },
-            { effort: 'high', description: 'Deep' },
-            { effort: 'max', description: 'Maximum' }
-          ]
-        },
-        {
-          slug: 'gpt-6.2-astra',
-          display_name: 'GPT-6.2-Astra',
-          visibility: 'list',
-          default_reasoning_level: 'high',
-          supported_reasoning_levels: [
-            { effort: 'medium', description: 'Balanced' },
-            { effort: 'max', description: 'Maximum' }
-          ]
-        },
-        {
-          slug: 'internal-hidden',
-          visibility: 'hide',
-          supported_reasoning_levels: [{ effort: 'low' }]
-        }
-      ]
-    }), 'utf8');
+function makeIdleCodexChild() {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+    child.emit('close', 1);
+  };
+  return child;
+}
 
-    const failSpawn = () => {
-      const child = new EventEmitter();
-      child.stdout = new PassThrough();
-      child.stderr = new PassThrough();
-      child.stdin = new PassThrough();
-      child.exitCode = null;
-      child.kill = () => {};
-      setImmediate(() => { child.exitCode = 1; child.emit('close', 1); });
-      return child;
-    };
+test('the default Codex watchdog detects a newly discovered rollout, size growth, and mtime-only changes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tmp = makeTempDir('agy-rollout-heartbeat-');
+  t.after(tmp.clean);
+  const sessions = join(tmp.dir, 'sessions');
+  mkdirSync(sessions);
+  const threadId = 'thread_heartbeat';
+  const file = join(sessions, 'rollout-' + threadId + '.jsonl');
+  const child = makeIdleCodexChild();
+  const result = runCodexExec({
+    binPath: 'fake-codex',
+    prompt: 'stream without JSONL stdout',
+    codexHome: tmp.dir,
+    timeoutMs: 3_600_001,
+    spawnFn: () => child
+  });
+  child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: threadId }) + '\n');
 
-    const cachedRes = await listCodexModels({
-      force: true,
-      home: tmp.dir,
-      detectFn: async () => ({ available: true, path: '/fake/codex', version: '0.172.0', source: 'codex-cli', fromPath: true, hasCodexHome: true }),
-      spawnFn: failSpawn,
-      execFn: async () => ({ ok: false, exitCode: 1, stdout: '', stderr: 'timeout' })
-    });
-    assert.equal(cachedRes.available, true);
-    assert.equal(cachedRes.catalogSource, 'models-cache');
-    assert.deepEqual(cachedRes.models.map(m => m.model), ['gpt-6.2-sol', 'gpt-6.2-astra']);
-    assert.deepEqual(
-      cachedRes.models[1].supportedReasoningEfforts.map(e => e.reasoningEffort),
-      ['medium', 'max']
-    );
+  t.mock.timers.tick(300_000);
+  assert.equal(child.killed, false);
+  writeFileSync(file, '{"type":"session_meta"}\n');
+  t.mock.timers.tick(600_000);
+  assert.equal(child.killed, false);
 
-    // Without models_cache.json, static config.toml fallback still preserves [desktop] enabled-reasoning-efforts
-    rmSync(join(codexHome, 'models_cache.json'));
-    assert.deepEqual(readCodexDesktopEnabledEfforts({ home: tmp.dir }), ['low', 'medium', 'high', 'xhigh', 'max']);
-    assert.equal(readCodexModelsCache({ home: tmp.dir }).ok, false);
+  appendFileSync(file, '{"type":"response_item"}\n');
+  t.mock.timers.tick(900_000);
+  assert.equal(child.killed, false);
 
-    const staticRes = await listCodexModels({
-      force: true,
-      home: tmp.dir,
-      detectFn: async () => ({ available: true, path: '/fake/codex', version: '0.172.0', source: 'codex-cli', fromPath: true, hasCodexHome: true }),
-      spawnFn: failSpawn,
-      execFn: async () => ({ ok: false, exitCode: 1, stdout: '', stderr: 'timeout' })
-    });
-    assert.equal(staticRes.catalogSource, 'config-toml');
-    assert.equal(staticRes.models.length, 1);
-    assert.equal(staticRes.models[0].model, 'gpt-6.2-sol');
-    assert.deepEqual(
-      staticRes.models[0].supportedReasoningEfforts.map(e => e.reasoningEffort),
-      ['low', 'medium', 'high', 'xhigh', 'max']
-    );
-  } finally {
-    tmp.clean();
-  }
+  const futureMtime = new Date(Date.now() + 10_000);
+  utimesSync(file, futureMtime, futureMtime);
+  t.mock.timers.tick(900_000);
+  assert.equal(child.killed, false);
+
+  const rejected = assert.rejects(result, { code: 'TIMEOUT', message: 'Codex stalled with no activity for 900000ms' });
+  t.mock.timers.tick(900_000);
+  await rejected;
+});
+
+test('a resumed Codex rollout must change and its activity never extends the overall deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tmp = makeTempDir('agy-rollout-deadline-');
+  t.after(tmp.clean);
+  const sessions = join(tmp.dir, 'sessions');
+  mkdirSync(sessions);
+  const threadId = 'thread_heartbeat_resume';
+  const file = join(sessions, 'rollout-' + threadId + '.jsonl');
+  writeFileSync(file, '{"type":"session_meta"}\n');
+  const start = child => runCodexExec({
+    binPath: 'fake-codex',
+    prompt: 'resume',
+    sessionId: threadId,
+    codexHome: tmp.dir,
+    idleTimeoutMs: 120,
+    timeoutMs: 200,
+    spawnFn: () => child
+  });
+
+  const silentChild = makeIdleCodexChild();
+  const stalled = assert.rejects(start(silentChild), { code: 'TIMEOUT', message: 'Codex stalled with no activity for 120ms' });
+  t.mock.timers.tick(120);
+  await stalled;
+
+  const activeChild = makeIdleCodexChild();
+  const timedOut = assert.rejects(start(activeChild), { code: 'TIMEOUT', message: 'Codex timed out after 200ms' });
+  appendFileSync(file, '{"type":"response_item"}\n');
+  t.mock.timers.tick(120);
+  assert.equal(activeChild.killed, false);
+  t.mock.timers.tick(80);
+  await timedOut;
 });

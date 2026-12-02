@@ -497,7 +497,7 @@ test('native host isolates SSH quota samples and defers auto-switch when another
                 return {
                   result: {
                     value: {
-                      ua: 'Mozilla/5.0 Antigravity/2.34.0',
+                      ua: 'Mozilla/5.0 Antigravity/2.34.0', isHub: true,
                       sshKind: (sshHost || isUnresolved) ? 'ssh' : '',
                       sshHost,
                       title: sshHost ? `Proj - Antigravity (SSH: ${sshHost})` : 'Antigravity'

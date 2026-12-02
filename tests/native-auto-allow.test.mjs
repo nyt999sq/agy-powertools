@@ -873,3 +873,33 @@ test('autoAllow emits clean structured audit events with zero forbidden dots and
   const bundled = src.replaceAll('export function', 'function');
   assert.doesNotThrow(() => new vm.Script(`(() => {\n${bundled}\n})();`));
 });
+
+test('selectApprovalOption never escalates once scope to session and delayed runAction aborts if card fingerprint mutates', async () => {
+  const sessionEl = { tagName: 'DIV', textContent: 'Always allow in this conversation' };
+  const sessionOnlyMatch = {
+    mode: 'options',
+    options: [{ kind: 'session', el: sessionEl, disabled: false }]
+  };
+  assert.equal(selectApprovalOption(sessionOnlyMatch, 'once'), null, 'scope=once must not fall back to session');
+  assert.equal(selectApprovalOption(sessionOnlyMatch, 'session')?.el, sessionEl);
+
+  // Mutating card text during observeDelayMs must abort auto-click
+  const dom = buildConversationDom({ modeLabel: 'Turbo' });
+  const clicks = [];
+  const origSubmitClick = dom.submitBtn.click;
+  dom.submitBtn.click = (...args) => { clicks.push('submit'); return origSubmitClick?.apply(dom.submitBtn, args); };
+  const ac = new AbortController();
+  installAutoAllow(dom.document, {
+    getOptions: () => ({ enabled: true, autoAllow: true, autoAllowTurboOnly: true, autoAllowScope: 'once' }),
+    signal: ac.signal,
+    observeDelayMs: 25,
+    submitDelayMs: 0,
+    pollIntervalMs: 0
+  });
+  // Mutate an option label before observeDelayMs fires so live fingerprint no longer matches scanned snapshot
+  const firstOpt = dom.card.querySelector('[role="radio"],[role="option"],button');
+  if (firstOpt?.childNodes?.[0]) firstOpt.childNodes[0].nodeValue = 'Always allow globally forever';
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(clicks.length, 0, 'changed card fingerprint must prevent stale delayed approval click');
+  ac.abort();
+});

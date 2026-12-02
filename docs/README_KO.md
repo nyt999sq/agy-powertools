@@ -224,6 +224,42 @@ sh ./install.sh
 
 ## 변경 이력
 
+### v2.20.0-beta.7
+
+**Beta 전용 개선 및 성능 강화**
+- `translate` 번역기 및 스트리밍 사고 과정 번역을 강화: 배치 타임아웃 폴백 및 전각/반각 혼합 플레이스홀더 복원 (PR #266), 실패 재시도 폭주 방지 / 컨트롤 바 DOM 안정화 / 캐시 초기화 시 LRU 동기화 (PR #267), 치환 모드에서 호버 시 원문 표시 (PR #268), 디바운스 비동기 원자적 캐시 플러시 / 스트리밍 말미 `useCache: false` 및 안전 승격 / 다중 문단 무료 배치 번역 (PR #269, @GavinYeow123 감사), 경량 단일 파일명 및 코드 식별자 번역 보호 (#270)
+- `beta-ai` 단계 및 명령 요약 번역(`betaActivityTranslate`)을 독립 토글로 분리하여 수동 모드나 사고 과정 번역이 꺼진 상태에서도 단독으로 동작하도록 지원 (#271)
+- `proxy` Keep-Alive HTTPS 프록시 터널 풀링, 프록시 범위별 TLS 세션 재사용, 연결/스트림 타임아웃 분리를 강화 (PR #277, @Hi-Jiajun 감사)
+- `analytics` 분석 캐시(`db-events-cache.json`, `usage-history-cache.json`)에 청크 비동기 원자적 쓰기를 도입하고 Windows 이름 바꾸기 재시도 및 정상 종료 플러시를 지원 (PR #278, @Hi-Jiajun 감사)
+
+**v2.19.8의 모든 안정 개선 사항 포함**
+- `paste` 1-32 MiB 대용량 클립보드 일반 텍스트를 자동 정리(14일 / 256 MiB)와 함께 로컬 파일 참조로 비동기 저장 및 삽입하며 13개 전체 UI 언어를 지원 (PR #265, @LeonMinGod 감사)
+- `composer` 속도/텔레메트리 필터링 및 1초 미만 `xxxms` TTFT, 압축 전 잔여 캐시 막대, 용량 초과 전체 오류 링, 1M `<0.1%` 표시, 로그 스케일 `SpeedIcon`, 사고 토큰 들여쓰기 및 13개 언어 설명, 레터박스 SVG 호버 좌표 수정 (PR #260, #261, #262, @GavinYeow123 감사)
+- `overview` 개요 차트/필터, 10만 건 초과 스택 오버플로, 별칭 번역 보호 및 모델/ID 폴백을 수정하고, 주간 할당량 `expired`와 `unstarted` 분리, 대상 WAL/폴더 피어 수동 새로고침, 개요/상태 패널 `recorded`/`retryErrors`/`avgTps` 정렬 및 창 숨김/비대시보드 탭 전환 시 15초 폴링 일시 정지를 추가 (PR #273, #274, #276, #275, @GavinYeow123 감사)
+- `session` `telemetry` 토큰 합계를 SQLite `requests`에 맞추고 `errorCount` 중복 제거 및 `modelTimeMs`에 비스트리밍/체크포인트 시간 포함, `mtimeMs:size` 기반 가격표/환율 캐싱 추가 (#263, @GavinYeow123 감사)
+- `accounts` 자동 전환 후보 조회 전후와 카운트다운 실행 전에 `stillDepleted()`를 재검증하고 단일 그룹 `active` 폴백을 추가 (PR #259, @yulong-ge 감사)
+- `sidebar` 멀티 탭 `/btw` 사이드 질문 추적의 DOM/fiber 인식과 공유 프로바이더 정리를 강화 (#272, @foreverchen9 감사)
+
+### v2.20.0-beta.6
+
+**Beta 전용 수정**
+- `office` `sshKind === 'local'`을 보고하는 로컬 데스크톱 창이 Office 미리보기, 로컬 HTML 미리보기 및 프롬프트 강화에서 원격 SSH로 오분류되던 문제를 수정하고 페이지 새로고침 후 호스트를 다시 탐색하도록 개선; Office 미리보기의 네이티브 링크 열기, 지연 동기화 및 폴백 마운트를 복원하면서 비-Office 탭 클릭이나 호버 시 조기 로드를 방지 (PR #251, @we1jia 감사)
+- `ui` 설정의 프롬프트 강화 사용자 지정 지침 입력란 위에 생기던 약 220px의 세로 여백을 수정하고(`.pt-enhance-meta { flex: none }`), 3열 선택기에 맞춰 Codex 저장된 추론 강도 유지 및 미구성 모델 경고를 적용 (PR #255, @nyt999sq 감사)
+
+**v2.19.7의 모든 안정 개선 사항 포함**
+- `accounts` 자동 전환 트리거 할당량 그룹 필터(`autoSwitchQuotaGroup`: `any` / `active` / `gemini` / `claude`)를 추가하고 13개 전체 UI 언어 현지화 지원 (#250, @Ceasers 감사)
+- `quota` 할당량 추정 시 `segDelta`의 반등/지터 중복 계산을 수정하고 `cycleStartMs` 경계 클리핑을 강화 (#253, @fanchengliu 감사)
+- `sidebar` 사이드바 실행 중 그룹에서 백그라운드 `/btw` 작업을 제한된 상태 확인 및 만료 처리와 함께 지속적으로 추적 (#252, @Ceasers 감사); 백그라운드 세션이 유휴 또는 새 대화를 잠그지 않도록 Beta AI 턴 확인을 현재 대화로 제한 (PR #257, @nyt999sq 감사)
+- `ui` 입력창 할당량 후광에 은은한 전체 둘레 배경 트랙을 추가하고 창이 보이지만 포커스를 잃었을 때 작업 빔을 약 20fps로 조절 (#254, @axunhiro-source 감사); Windows 직접 바로가기에 `windowsHide: false` 적용 (#256, @sfgawrgarf 감사)
+- `subagent` Codex `models_cache.json` 및 `[desktop]` 추론 강도 폴백(15초 성능 저하 TTL)을 추가하고 서브에이전트 작업 공간의 실시간 `phase` 동기화 지원 (PR #255, @nyt999sq 감사)
+
+### v2.20.0-beta.5
+
+**성능 및 Beta 개선**
+- `office` Office 오프라인 미리보기 병목 현상을 해소: XLSX 미리보기 및 검색을 처음 256열로 제한(희소한 `XFD1000` 시트에서 발생하는 82 MB JSON 폭증 방지), 30초 상한 검증 완료 DOCX 캐시를 추가해 청크 간 O(N^2) 디스크 읽기 및 SHA-256 재해싱을 제거, XLSX ZIP 항목을 단일 패스로 압축 해제, 500ms 하트비트마다 380줄 스타일시트를 다시 쓰지 않도록 중단하고 네이티브 및 Sidecar 미리보기 모두에 175ms 검색 디바운스를 추가 (#245, @GavinYeow123 감사)
+- `perf` PR #239의 안전한 최적화를 선별 반영하고 강화 (@Hi-Jiajun 감사): 바이트 오프셋 기반 증분 `transcript.jsonl` 파싱(`fstatSync` 짧은 읽기 보호 + 16 MiB 캐시 상한) 및 64 KB 선두 청크 제목 스캔, `p50`/`p90`/`last` TTFT 백분위수와 추론 등급별 캐시 이상 분리 및 TTFT `stateValueSig` 갱신, 증분 `'append'` 사고 과정 번역 CDP 델타 및 2방향 순서 보장 무료 번역, `ino`/`bigint` 스탬프 프록시 설정 캐싱, 범위 지정 30분 `temperature` 음수 캐시, 공식 `api.openai.com` `prompt_cache_key`, 의도 예측용 추론 `maxTokens: 1024`, 통합 `#228` 추론 강도를 통한 Gemini 2.5 Flash 사고 끄기 지원
+- `v2.19.6`의 모든 안정 기능 및 수정 사항 포함 (`평균 TTFT` / `Avg TTFT` 열 PR #234, 멀티 디바이스 동기화 및 선택형 패밀리 그룹 공유 할당량 풀 #237, Windows `agy-node.cmd` 및 `conhost.exe` 수정 PR #240 / #238, 백엔드/UI/i18n/자동 허용/프록시 수정 PR #241/#242/#243, 서브에이전트 MCP 및 Codex 워치독 안정성 #244/#247, 도킹된 서브에이전트 브라우저 가림 수정 #248, 트랜스크립트 검색/DB LRU/작업 공간 상한 #245, CDP/SSH/리디렉션/런처 보안 강화 #246)
+
 ### v2.20.0-beta.4
 
 **새 기능 (Beta 사전 릴리스)**

@@ -229,6 +229,42 @@ Mọi thiết lập áp dụng trực tiếp trong **Powertools -> Cài đặt**
 <a id="lich-su-phien-ban"></a>
 ## Lịch sử phiên bản
 
+### v2.20.0-beta.7
+
+**Cải tiến Beta và gia cố hiệu năng**
+- `translate` Gia cố trình dịch và dịch suy nghĩ trực tiếp: dự phòng hết thời gian chờ theo lô và khôi phục trình giữ chỗ hỗn hợp toàn/bán chiều rộng (PR #266), chống bão thử lại khi lỗi / ổn định DOM thanh điều khiển / đồng bộ LRU khi xóa bộ nhớ đệm (PR #267), hiển thị nguyên bản khi di chuột ở chế độ thay thế (PR #268), ghi bộ nhớ đệm nguyên tử bất đồng bộ có debounce / đuôi luồng `useCache: false` và nâng cấp an toàn / gom lô miễn phí nhiều đoạn (PR #269, cảm ơn @GavinYeow123), cùng bảo vệ nhẹ cho tên tệp trần và định danh mã (#270)
+- `beta-ai` Tách biệt dịch tóm tắt bước và lệnh (`betaActivityTranslate`) thành công tắc độc lập, hoạt động trong chế độ thủ công và ngay cả khi tắt dịch quá trình suy nghĩ (#271)
+- `proxy` Gia cố nhóm đường hầm proxy HTTPS Keep-Alive, tái sử dụng phiên TLS cô lập theo proxy và tách riêng thời gian chờ kết nối/luồng (PR #277, cảm ơn @Hi-Jiajun)
+- `analytics` Bổ sung ghi nguyên tử bất đồng bộ theo khối cho bộ nhớ đệm phân tích (`db-events-cache.json`, `usage-history-cache.json`) kèm thử lại đổi tên trên Windows và xả dữ liệu khi tắt gọn (PR #278, cảm ơn @Hi-Jiajun)
+
+**Bao gồm toàn bộ cải tiến ổn định của v2.19.8**
+- `paste` Hỗ trợ dán văn bản thuần kích thước lớn (1-32 MiB) lưu bất đồng bộ dưới dạng tham chiếu tệp cục bộ với tự động dọn dẹp (14 ngày / 256 MiB) trên đầy đủ 13 ngôn ngữ giao diện (PR #265, cảm ơn @LeonMinGod)
+- `composer` Sửa lọc tốc độ/đo từ xa và TTFT dưới 1 giây dạng `xxxms`, thanh bộ nhớ đệm cũ trước khi nén, vòng lỗi đầy đủ khi vượt dung lượng, hiển thị `<0.1%` cho cửa sổ 1M, `SpeedIcon` thang logarit, thụt lề token suy nghĩ kèm giải thích 13 ngôn ngữ và tọa độ di chuột SVG có khung đệm (PR #260, #261, #262, cảm ơn @GavinYeow123)
+- `overview` Sửa biểu đồ, bộ lọc Tổng quan, tràn ngăn xếp >100k yêu cầu, bảo vệ biệt danh khỏi dịch nhầm và dự phòng model/ID; tách trạng thái hạn mức tuần `expired` và `unstarted`, thêm làm mới thủ công có mục tiêu theo WAL/ngang hàng thư mục, đồng bộ `recorded`/`retryErrors`/`avgTps` giữa Tổng quan và Trạng thái, đồng thời tạm dừng thăm dò 15 giây khi ẩn hoặc ở tab khác (PR #273, #274, #276, #275, cảm ơn @GavinYeow123)
+- `session` Đồng bộ tổng token `telemetry` với SQLite `requests`, khử trùng lặp `errorCount`, tính thời lượng không truyền trực tiếp/điểm kiểm tra vào `modelTimeMs` và lưu đệm đọc giá/tỷ giá theo `mtimeMs:size` (#263, cảm ơn @GavinYeow123)
+- `accounts` Kiểm tra lại `stillDepleted()` trước/sau khi tìm ứng viên và trước khi thực thi đếm ngược tự động chuyển tài khoản, kèm dự phòng `active` cho trường hợp một nhóm (PR #259, cảm ơn @yulong-ge)
+- `sidebar` Gia cố nhận diện DOM/fiber khi theo dõi câu hỏi phụ `/btw` đa tab và dọn dẹp trình cung cấp dùng chung (#272, cảm ơn @foreverchen9)
+
+### v2.20.0-beta.6
+
+**Bản sửa lỗi riêng cho Beta**
+- `office` Sửa lỗi cửa sổ máy tính cục bộ báo `sshKind === 'local'` bị phân loại nhầm thành SSH từ xa trong Xem trước Office, Xem trước HTML cục bộ và Cải thiện lời nhắc, đồng thời thăm dò lại máy chủ sau khi tải lại trang; khôi phục mở liên kết gốc, đồng bộ trễ và gắn kết dự phòng của Xem trước Office trong khi ngăn tải sớm khi nhấp hoặc di chuột vào thẻ không phải Office (PR #251, cảm ơn @we1jia)
+- `ui` Sửa khoảng trắng dọc khoảng 220px phía trên ô hướng dẫn tùy chỉnh của Trình cải thiện lời nhắc trong Cài đặt (`.pt-enhance-meta { flex: none }`), đồng thời điều chỉnh cơ chế giữ mức suy luận đã lưu của Codex và cảnh báo mô hình chưa cấu hình cho bộ chọn 3 cột (PR #255, cảm ơn @nyt999sq)
+
+**Bao gồm toàn bộ cải tiến ổn định của v2.19.7**
+- `accounts` Bổ sung bộ lọc nhóm hạn mức kích hoạt tự động chuyển tài khoản (`autoSwitchQuotaGroup`: `any` / `active` / `gemini` / `claude`) trên toàn bộ 13 ngôn ngữ giao diện (#250, cảm ơn @Ceasers)
+- `quota` Sửa lỗi đếm trùng do bật nảy/nhiễu trong `segDelta` khi ước tính hạn mức và gia cố cắt biên `cycleStartMs` (#253, cảm ơn @fanchengliu)
+- `sidebar` Duy trì theo dõi tác vụ `/btw` chạy nền trong Nhóm đang chạy ở thanh bên với cơ chế kiểm tra trạng thái tiết lưu và hết hạn (#252, cảm ơn @Ceasers); giới hạn kiểm tra lượt chạy của Beta AI trong cuộc trò chuyện hiện tại để phiên chạy nền không khóa hội thoại nhàn rỗi hoặc mới tạo (PR #257, cảm ơn @nyt999sq)
+- `ui` Bổ sung đường nền mảnh quanh toàn chu vi vòng sáng hạn mức của khung nhập liệu và tiết lưu tia sáng đang chạy xuống khoảng 20fps khi cửa sổ vẫn hiển thị nhưng mất tiêu điểm (#254, cảm ơn @axunhiro-source); khởi chạy lối tắt trực tiếp trên Windows với `windowsHide: false` (#256, cảm ơn @sfgawrgarf)
+- `subagent` Bổ sung dự phòng Codex `models_cache.json` và mức suy luận `[desktop]` với TTL suy giảm 15 giây, cùng đồng bộ `phase` trực tiếp trong không gian làm việc Tác nhân phụ (PR #255, cảm ơn @nyt999sq)
+
+### v2.20.0-beta.5
+
+**Hiệu năng & Cải tiến Beta**
+- `office` Loại bỏ các điểm nghẽn của xem trước Office ngoại tuyến: giới hạn xem trước và tìm kiếm XLSX trong 256 cột đầu tiên (tránh phình JSON 82 MB trên các trang tính thưa `XFD1000`), bổ sung bộ nhớ đệm DOCX đã xác thực giới hạn 30 giây nhằm loại bỏ việc đọc đĩa O(N^2) và băm lại SHA-256 qua từng phân đoạn, giải nén mục ZIP XLSX trong một lượt duy nhất, ngừng ghi lại bảng định kiểu 380 dòng ở mỗi nhịp 500 ms và thêm độ trễ tìm kiếm (debounce) 175 ms cho cả bản xem trước gốc lẫn Sidecar (#245, cảm ơn @GavinYeow123)
+- `perf` Chọn lọc và gia cố các tối ưu an toàn từ PR #239 (cảm ơn @Hi-Jiajun): phân tích tăng dần `transcript.jsonl` theo độ lệch byte (bảo vệ đọc thiếu `fstatSync` + giới hạn bộ nhớ đệm 16 MiB) và quét tiêu đề theo khối đầu 64 KB; các phân vị TTFT `p50`/`p90`/`last`, tách biệt phát hiện bất thường cache theo bậc suy luận và làm mới `stateValueSig` của TTFT; sai phân CDP `'append'` tăng dần cho dịch quá trình suy nghĩ và dịch miễn phí có thứ tự 2 luồng; lưu đệm cài đặt proxy gắn dấu `ino`/`bigint`; bộ nhớ đệm âm `temperature` có phạm vi trong 30 phút, `prompt_cache_key` chính thức của `api.openai.com`, `maxTokens: 1024` suy luận cho dự đoán ý định và tắt suy nghĩ Gemini 2.5 Flash qua mức nỗ lực suy luận thống nhất `#228`
+- Bao gồm toàn bộ tính năng ổn định và bản sửa lỗi từ `v2.19.6` (cột `TTFT TB` / `Avg TTFT` PR #234, đồng bộ đa thiết bị và nhóm hạn mức dùng chung gia đình dạng chọn tham gia #237, sửa lỗi `agy-node.cmd` và `conhost.exe` trên Windows PR #240 / #238, sửa lỗi backend/UI/i18n/tự động cho phép/proxy PR #241/#242/#243, độ tin cậy MCP tác nhân phụ và watchdog Codex #244/#247, khắc phục trình duyệt che khuất khung tác nhân phụ gắn cố định #248, giới hạn tìm kiếm bản ghi/LRU CSDL/không gian làm việc #245 và gia cố bảo mật CDP/SSH/chuyển hướng/trình khởi chạy #246)
+
 ### v2.20.0-beta.4
 
 **Tính năng mới (Bản phát hành trước Beta)**

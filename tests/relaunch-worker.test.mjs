@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import {
   validateRelaunchJob,
@@ -14,7 +15,8 @@ import {
   listWindowsCredentialWriters,
   verifiedSwitchProfileDir,
   buildCleanTargetEnv,
-  runRelaunchJob
+  runRelaunchJob,
+  runRelaunchWorkerCli
 } from '../scripts/relaunch-worker.mjs';
 import {
   configureLaunchers,
@@ -153,6 +155,7 @@ test('parseTasklistPids excludes self/parent PIDs, buildCleanTargetEnv scrubs ru
   const dirtyBase = {
     PATH: 'C:\\Windows',
     ELECTRON_RUN_AS_NODE: '1',
+    AGY_RELAUNCH_FROM_CMD: '1',
     NODE_OPTIONS: '--inspect',
     ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234',
     ANTIGRAVITY_CSRF_TOKEN: 'tok',
@@ -167,6 +170,7 @@ test('parseTasklistPids excludes self/parent PIDs, buildCleanTargetEnv scrubs ru
     proxyEnv: { HTTP_PROXY: 'http://127.0.0.1:7897', AGY_POWERTOOLS_PROXY_SPEC: 'spec' }
   });
   assert.equal(withProxy.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(withProxy.AGY_RELAUNCH_FROM_CMD, undefined);
   assert.equal(withProxy.NODE_OPTIONS, undefined);
   assert.equal(withProxy.ANTIGRAVITY_LS_ADDRESS, undefined);
   assert.equal(withProxy.ANTIGRAVITY_SIDECAR_TOKEN, undefined);
@@ -253,6 +257,71 @@ test('parseTasklistPids excludes self/parent PIDs, buildCleanTargetEnv scrubs ru
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Windows relaunch CLI started by cmd detaches itself and exits before running inline', async t => {
+  const scriptPath = resolve('scripts/relaunch-worker.mjs');
+  const jobPath = resolve('relaunch-job.json');
+  const env = { AGY_RELAUNCH_FROM_CMD: '1', ELECTRON_RUN_AS_NODE: '1' };
+  const unref = t.mock.fn();
+  const spawnProcess = t.mock.fn(() => ({ pid: 1234, unref }));
+  const runJob = t.mock.fn();
+  const exitProcess = t.mock.fn();
+
+  await runRelaunchWorkerCli(scriptPath, {
+    jobPath, platform: 'win32', env, execPath: process.execPath, spawnProcess, runJob, exitProcess
+  });
+
+  assert.deepEqual(spawnProcess.mock.calls.map(call => call.arguments), [
+    [process.execPath, [scriptPath, jobPath], {
+      detached: true, stdio: 'ignore', windowsHide: true, env: { ELECTRON_RUN_AS_NODE: '1' }
+    }]
+  ]);
+  assert.equal(env.AGY_RELAUNCH_FROM_CMD, '1');
+  assert.equal(unref.mock.callCount(), 1);
+  assert.deepEqual(exitProcess.mock.calls.map(call => call.arguments), [[0]]);
+  assert.equal(runJob.mock.callCount(), 0);
+});
+
+test('relaunch CLI runs inline when the cmd marker, Windows platform, or job path is absent', async t => {
+  const scriptPath = resolve('scripts/relaunch-worker.mjs');
+  const jobPath = resolve('relaunch-job.json');
+  const cmdEnv = { AGY_RELAUNCH_FROM_CMD: '1' };
+  const spawnProcess = t.mock.fn();
+  const exitProcess = t.mock.fn();
+  const runJob = t.mock.fn(async path => ({ ok: Boolean(path) }));
+  for (const options of [
+    { platform: 'win32', env: {}, jobPath },
+    { platform: 'linux', env: cmdEnv, jobPath },
+    { platform: 'win32', env: cmdEnv, jobPath: '' }
+  ]) {
+    assert.equal(await runRelaunchWorkerCli(scriptPath, { ...options, spawnProcess, runJob, exitProcess }), options.jobPath ? 0 : 1);
+  }
+  assert.deepEqual(runJob.mock.calls.map(call => call.arguments), [[jobPath], [jobPath], ['']]);
+  assert.equal(spawnProcess.mock.callCount(), 0);
+  assert.equal(exitProcess.mock.callCount(), 0);
+});
+
+test('Windows relaunch CLI falls back inline when the detached spawn throws or returns no PID', async t => {
+  const scriptPath = resolve('scripts/relaunch-worker.mjs');
+  const jobPath = resolve('relaunch-job.json');
+  const failedChild = new EventEmitter();
+  const spawnProcess = t.mock.fn(() => { throw new Error('spawn failed'); });
+  const runJob = t.mock.fn(async () => ({ ok: true }));
+  const exitProcess = t.mock.fn();
+  const options = { platform: 'win32', env: { AGY_RELAUNCH_FROM_CMD: '1' }, jobPath, runJob, exitProcess };
+
+  assert.equal(await runRelaunchWorkerCli(scriptPath, { ...options, spawnProcess }), 0);
+  assert.equal(spawnProcess.mock.callCount(), 1);
+  assert.equal(await runRelaunchWorkerCli(scriptPath, { ...options, spawnProcess: () => failedChild }), 0);
+  assert.equal(failedChild.emit('error', new Error('spawn ENOENT')), true);
+  assert.deepEqual(runJob.mock.calls.map(call => call.arguments), [[jobPath], [jobPath]]);
+  assert.equal(exitProcess.mock.callCount(), 0);
+});
+
+test('the relaunch batch file sets the cmd marker before selecting a worker runtime', () => {
+  const cmd = readFileSync(new URL('../scripts/relaunch-antigravity.cmd', import.meta.url), 'utf8');
+  assert.match(cmd, /^set "AGY_RELAUNCH_FROM_CMD=1"\r?\nwhere node\.exe/m);
 });
 
 test('live Windows relaunch-worker spawns detached target with zero ConPTY leak, verbatim proxy args, env scrubbing, atomic onboarding sync, and intact static scripts', { skip: process.platform !== 'win32' }, async () => {

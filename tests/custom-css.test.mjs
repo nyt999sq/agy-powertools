@@ -666,6 +666,7 @@ test('native-host single-layer theme RPCs (get/set/createTheme/deleteTheme/reset
     async send(method, params) {
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame' } } };
       if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script-1' };
+      if (method === 'Runtime.evaluate' && params?.expression?.includes('navigator.userAgent')) return { result: { value: { isHub: true } } };
       if (method === 'Runtime.evaluate') {
         evalLog.push(params.expression);
         if (params.expression.includes('ready:Boolean(globalThis.__agyLocalization)')) {

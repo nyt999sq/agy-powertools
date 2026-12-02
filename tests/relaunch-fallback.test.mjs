@@ -797,6 +797,7 @@ test('native-host proxy.relaunch returns fail-closed manualRestartRequired with 
         async send(method, params) {
           if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } };
           if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script' };
+          if (method === 'Runtime.evaluate' && params?.expression?.includes('navigator.userAgent')) return { result: { value: { isHub: true } } };
           if (params?.expression?.startsWith('globalThis.__agyPowertoolsReceive?.(')) {
             vm.runInNewContext(params.expression, {
               __agyPowertoolsReceive: (id, data) => { lastReply = JSON.parse(JSON.stringify(data)); }
@@ -1295,6 +1296,7 @@ test('Issues #141, #145 & PR #143: native-host exposes proxy autoRelaunchState a
           async send(method, params) {
             if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } };
             if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script' };
+            if (method === 'Runtime.evaluate' && params?.expression?.includes('navigator.userAgent')) return { result: { value: { isHub: true } } };
             if (method === 'Runtime.evaluate') {
               const expr = String(params?.expression || '');
               if (isSwarm) swarmEvals.push(expr);
@@ -1375,12 +1377,11 @@ test('Issues #141, #145 & PR #143: native-host exposes proxy autoRelaunchState a
     assert.equal(translateBatchCalls.at(-1).items[0].length, 1000);
     assert.equal(translateBatchCalls.at(-1).maxConcurrency, 4);
 
-    // 6. Strict host gate rejects when betaThinkingTrigger === 'manual'
+    // 6. Issue #271: beta.translateBatch stays allowed when betaThinkingTrigger === 'manual' (and even when betaThinkingTranslate === false)
     await callRpc(9, { method: 'settings.set', settings: { betaThinkingTrigger: 'manual' } });
-    const manualDenied = await callRpc(10, { method: 'beta.translateBatch', items: ['blocked'] });
-    assert.equal(manualDenied.ok, false);
-    assert.equal(manualDenied.code, 'disabled');
-    assert.deepEqual(manualDenied.items, []);
+    const manualAllowed = await callRpc(10, { method: 'beta.translateBatch', items: ['allowed-in-manual'] });
+    assert.equal(manualAllowed.ok, true);
+    assert.equal(manualAllowed.items.length, 1);
 
     // 7. Disabling betaActivityTranslate aborts in-flight activity batch without aborting unrelated thinking request
     await callRpc(11, { method: 'settings.set', settings: { betaThinkingTrigger: 'auto', betaActivityTranslate: true } });
@@ -1398,6 +1399,10 @@ test('Issues #141, #145 & PR #143: native-host exposes proxy autoRelaunchState a
     const thinkDone = await thinkingPromise;
     assert.equal(thinkDone.ok, true);
     assert.equal(thinkDone.text, 'DONE');
+    const disabledDenied = await callRpc(15, { method: 'beta.translateBatch', items: ['blocked'] });
+    assert.equal(disabledDenied.ok, false);
+    assert.equal(disabledDenied.code, 'disabled');
+    assert.deepEqual(disabledDenied.items, []);
   } finally {
     await stop?.();
     globalThis.fetch = fetchBefore;
@@ -1464,6 +1469,7 @@ test('native-host owns the account switch lock through preflight and relaunch, t
         async send(method, params) {
           if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } };
           if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script' };
+          if (method === 'Runtime.evaluate' && params?.expression?.includes('navigator.userAgent')) return { result: { value: { isHub: true } } };
           if (params?.expression?.startsWith('globalThis.__agyPowertoolsReceive?.(')) {
             vm.runInNewContext(params.expression, { __agyPowertoolsReceive: (id, data) => replies.set(id, data) });
           }

@@ -8,16 +8,17 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  statSync,
+  truncateSync,
   utimesSync,
   writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { completeText } from '../lib/ai-provider.mjs';
-import { formatUsageText, parseDispatchArgs, runDispatchCli } from '../scripts/codex-dispatch.mjs';
 import {
   computeLineDiffStats,
   computeTelemetrySnapshot,
@@ -49,6 +50,42 @@ function makeTempDir(prefix = 'agy-ext-test-') {
     clean: () => rmSync(dir, { recursive: true, force: true })
   };
 }
+
+test('run_command timeout terminates a grandchild holding inherited stdio', { timeout: 8000 }, async t => {
+  const tmp = makeTempDir();
+  t.after(tmp.clean);
+  const pidPath = join(tmp.dir, 'grandchild.pid');
+  const script = [
+    'const { spawn } = require("node:child_process")',
+    'const { writeFileSync } = require("node:fs")',
+    'const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "inherit"], windowsHide: true })',
+    'child.once("spawn", () => { writeFileSync(process.argv[1], String(child.pid)); console.log("grandchild started"); })',
+    'setInterval(() => {}, 1000)'
+  ].join('; ');
+  let pid;
+  t.after(() => {
+    if (pid) {
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+    }
+  });
+  const result = await executeWorkspaceTool({
+    name: 'run_command',
+    args: { command: process.execPath, args: ['-e', script, pidPath], timeoutMs: 2000 },
+    workspaceRoot: tmp.dir,
+    permission: 'workspace-exec'
+  });
+  pid = Number(readFileSync(pidPath, 'utf8'));
+  assert.equal(result.timedOut, true);
+  assert.match(result.output, /grandchild started/);
+  if (process.platform === 'win32') {
+    const isAlive = () => {
+      try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
+    };
+    for (let i = 0; i < 20 && isAlive(); i++) await delay(50);
+    assert.equal(isAlive(), false);
+    pid = undefined;
+  }
+});
 
 test('computeLineDiffStats and globToRegExp handle edge cases accurately', () => {
   assert.deepEqual(computeLineDiffStats('', ''), { addedLines: 0, removedLines: 0 });
@@ -260,6 +297,57 @@ test('workspace sandbox enforces containment, glob_files, bounded read_file, acc
   } finally {
     root.clean();
   }
+});
+
+test('workspace reads, edits and overwrites reject oversized existing files before loading them', async t => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'agy-workspace-file-cap-'));
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
+  const path = 'large.txt';
+  const targetFile = join(workspaceRoot, path);
+  const maxBytes = 10 * 1024 * 1024;
+  writeFileSync(targetFile, 'existing');
+  truncateSync(targetFile, maxBytes + 1);
+  const touchedFiles = new Map();
+
+  for (const [name, args] of [
+    ['read_file', { path }],
+    ['write_file', { path, content: 'new content' }],
+    ['edit_file', { path, target: 'existing', replacement: 'changed' }]
+  ]) {
+    const result = await executeWorkspaceTool({ name, args, workspaceRoot, permission: 'workspace-write', touchedFiles });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'file-too-large');
+    assert.equal(result.sizeBytes, maxBytes + 1);
+    assert.equal(result.maxBytes, maxBytes);
+  }
+  assert.equal(statSync(targetFile).size, maxBytes + 1);
+  assert.equal(touchedFiles.size, 0);
+});
+
+test('workspace search preserves regex matches, rejects oversized patterns, and handles cancellation and deadlines', async t => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'agy-workspace-search-'));
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
+  mkdirSync(join(workspaceRoot, 'nested'));
+  writeFileSync(join(workspaceRoot, 'nested', 'input.txt'), 'entry 12\nEntry 34\nsomething else');
+  const search = (args, signal) => executeWorkspaceTool({ name: 'search_files', args, workspaceRoot, signal });
+
+  const match = await search({ query: String.raw`^entry \d+$`, isRegex: true, maxResults: 1 });
+  assert.equal(match.ok, true, match.error);
+  assert.equal(match.truncated, true);
+  assert.deepEqual(match.matches, ['nested/input.txt:1: entry 12']);
+  assert.match((await search({ query: 'x'.repeat(1025), isRegex: true })).error, /1024 character limit/);
+  assert.match((await search({ query: '[', isRegex: true })).error, /Invalid regex/);
+
+  const controller = new AbortController();
+  const pending = search({ query: 'entry' }, controller.signal);
+  controller.abort();
+  assert.equal((await pending).code, 'aborted');
+  assert.equal((await search({ query: 'entry', isRegex: true }, controller.signal)).code, 'aborted');
+
+  t.mock.method(AbortSignal, 'timeout', () => AbortSignal.abort(new DOMException('Deadline reached', 'TimeoutError')));
+  const timedOut = await search({ query: '^entry', isRegex: true });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.code, 'regex-timeout');
 });
 
 test('Direct-API worker gates disabled setting, executes parallel read-only tools, persists v2 timeline with thinking & diffs, supports continueWorker/sendMessage/deleteSession/clearRecentWorkers/abort', async () => {
@@ -2504,7 +2592,7 @@ test('per-session attribution resolves parentConversationId via explicit, transc
 
     // Inject a legacy unscoped session record into live-status.json
     const livePath = join(dataDir, 'external-workers', 'live-status.json');
-    const liveSnap = JSON.parse(readFileSync(livePath, 'utf8'));
+    const liveSnap = { version: 2, updatedAt: Date.now(), active: [], recent: [] };
     liveSnap.recent.push({
       sessionId: 'ext_legacy_unscoped',
       role: 'Legacy Worker',
@@ -2533,6 +2621,8 @@ test('per-session attribution resolves parentConversationId via explicit, transc
 
     const statusAll = service.getWorkerStatus();
     assert.equal(statusAll.recent.length, 3);
+    assert.equal(service.deleteSession({ sessionId: 'ext_legacy_unscoped' }).deleted, true);
+    assert.equal(service.getWorkerStatus({ sessionId: 'ext_legacy_unscoped' }).found, false);
 
     // continueWorker preserves original parentConversationId even when active-context points elsewhere
     const contA = await service.continueWorker({ sessionId: runA.sessionId, prompt: 'Follow-up for A' });
@@ -2750,19 +2840,16 @@ test('cleanup invariants: deleted files gone, zero-hook hooks.json, clean mcp_co
     'lib/model-context.mjs',
     'lib/external-compaction.mjs',
     'lib/codex-bridge.mjs',
-    'lib/external-process-guard.mjs',
     'lib/translator.mjs',
     'lib/intent-predictor.mjs',
     'lib/settings.mjs',
     'lib/external-agent.mjs',
     'scripts/external-agent-mcp.mjs',
-    'scripts/codex-dispatch.mjs',
     'mcp_config.json',
     'hooks.json',
     'skills/external-subagent/SKILL.md',
     'lib/package.mjs',
     'tests/codex-bridge.test.mjs',
-    'tests/external-process-guard.test.mjs',
     'tests/model-context.test.mjs',
     'tests/external-compaction.test.mjs',
     'tests/external-agent.test.mjs'
@@ -2773,7 +2860,7 @@ test('cleanup invariants: deleted files gone, zero-hook hooks.json, clean mcp_co
     const content = readFileSync(resolve(rel), 'utf8');
     assert.equal(forbiddenMiddleDotRe.test(content), false, `Forbidden middle dot found in ${rel}`);
     assert.equal(forbiddenLocalPathRe.test(content), false, `Forbidden local path found in ${rel}`);
-    if (rel === 'lib/external-agent.mjs' || rel === 'lib/codex-bridge.mjs' || rel === 'lib/external-process-guard.mjs' || rel === 'scripts/codex-dispatch.mjs') {
+    if (rel === 'lib/external-agent.mjs' || rel === 'lib/codex-bridge.mjs') {
       assert.equal(new RegExp('shell\\s*:\\s*tr' + 'ue').test(content), false, `shell-true found in ${rel}`);
     }
   }
@@ -3421,6 +3508,30 @@ test('HTTP 529 retries and clears stale partial draft while HTTP 400 fails immed
   assert.equal(attempt400, 1, 'Permanent HTTP 400 must fail fast with zero retries');
 });
 
+for (const status of [429, 503]) {
+  test(`HTTP ${status} with an excessive Retry-After fails immediately`, async t => {
+    let requests = 0;
+    const { cwd, service } = makeDirectWorkerFixture(t, {
+      fetcher: async () => {
+        requests++;
+        return Response.json({ error: { message: 'Try again tomorrow' } }, {
+          status,
+          headers: { 'Retry-After': '86400' }
+        });
+      }
+    });
+    const result = await service.runWorker({
+      prompt: 'Check rate limit response',
+      cwd,
+      enableProviderWebSearch: false,
+      signal: AbortSignal.timeout(3000)
+    });
+    assert.equal(result.code, 'http-error', result.error);
+    assert.match(result.error, /Try again tomorrow/);
+    assert.equal(requests, 1);
+  });
+}
+
 test('Direct worker actually retries a terminated response with UND_ERR_SOCKET', async t => {
   let calls = 0;
   const { service, cwd } = makeDirectWorkerFixture(t, {
@@ -3538,489 +3649,4 @@ test('Issue #228: Direct-API subagents honor externalWorkerEffort across ask, ru
   assert.equal(defaultRun.ok, true, defaultRun.error);
   assert.equal(Object.hasOwn(receivedCalls.at(-1), 'reasoningEffort'), false);
   assert.equal(Object.hasOwn(defaultRun, 'reasoningEffort'), false);
-});
-
-test('forkWorker supports Codex thread/fork and Direct-API deep-clone, enforces mutual exclusion, and blocks ephemeral continue/fork', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy-fork-test-'));
-  const ws = join(dir, 'ws');
-  const dataDir = join(dir, 'data');
-  mkdirSync(ws, { recursive: true });
-  mkdirSync(dataDir, { recursive: true });
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-
-  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
-    externalSubagents: true,
-    externalWorkerTarget: 'codex::gpt-6.2-sol',
-    externalPermission: 'workspace-write'
-  }), 'utf8');
-
-  const codexCalls = [];
-  const codexSvc = createExternalAgentService({
-    dataDir,
-    listCodexModelsFn: async () => ({
-      available: true,
-      path: '/fake/codex',
-      version: '0.172.0',
-      source: 'codex-cli',
-      fromPath: true,
-      hasCodexHome: true,
-      defaultModel: 'gpt-6.2-sol',
-      defaultEffort: 'high',
-      models: [{
-        model: 'gpt-6.2-sol',
-        displayName: 'GPT-6.2-Sol',
-        isDefault: true,
-        defaultReasoningEffort: 'high',
-        supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }]
-      }]
-    }),
-    runCodexTurnFn: async opts => {
-      codexCalls.push(opts);
-      const isFork = Boolean(opts.forkFromThreadId);
-      const tid = isFork ? 'thr_codex_fork_2' : (opts.ephemeral ? 'thr_ephem_1' : 'thr_codex_base_1');
-      return {
-        ok: true,
-        transport: 'app-server',
-        threadId: tid,
-        ephemeral: Boolean(opts.ephemeral),
-        resumeCommand: opts.ephemeral ? '' : `codex resume ${tid}`,
-        actualModel: opts.model || 'gpt-6.2-sol',
-        actualReasoningEffort: opts.reasoningEffort || 'high',
-        text: isFork ? 'Forked reply' : 'Base reply',
-        steps: [{ index: 1, thinking: '', text: isFork ? 'Forked reply' : 'Base reply', toolCalls: [] }],
-        usage: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 10, totalTokens: 30 },
-        touchedFiles: [],
-        totalAdded: 0,
-        totalRemoved: 0,
-        durationMs: 15
-      };
-    }
-  });
-
-  // 1. Mutual exclusion between sessionId and forkFromSessionId
-  const conflict = await codexSvc.runWorker({
-    prompt: 'Conflict',
-    cwd: ws,
-    sessionId: 'codex_aaa',
-    forkFromSessionId: 'codex_bbb'
-  });
-  assert.equal(conflict.ok, false);
-  assert.equal(conflict.code, 'invalid-argument');
-
-  // 2. Ephemeral session blocks continueWorker & forkWorker
-  const ephem = await codexSvc.runWorker({ prompt: 'One shot', cwd: ws, ephemeral: true });
-  assert.equal(ephem.ok, true, ephem.error);
-  assert.equal(ephem.ephemeral, true);
-  assert.equal(ephem.resumeCommand, '');
-  const contEphem = await codexSvc.continueWorker({ sessionId: ephem.sessionId, prompt: 'Continue?' });
-  assert.equal(contEphem.ok, false);
-  assert.equal(contEphem.code, 'session-ephemeral');
-  const forkEphem = await codexSvc.forkWorker({ forkFromSessionId: ephem.sessionId, prompt: 'Fork?' });
-  assert.equal(forkEphem.ok, false);
-  assert.equal(forkEphem.code, 'session-ephemeral');
-
-  // 3. Persistent Codex session forks via thread/fork into a distinct sessionId
-  const base = await codexSvc.runWorker({ prompt: 'Initial Codex task', cwd: ws });
-  assert.equal(base.ok, true, base.error);
-  const forked = await codexSvc.runWorker({ forkFromSessionId: base.sessionId, prompt: 'Explore alternative' });
-  assert.equal(forked.ok, true, forked.error);
-  assert.notEqual(forked.sessionId, base.sessionId);
-  assert.equal(forked.forkedFromSessionId, base.sessionId);
-  assert.equal(forked.codexThreadId, 'thr_codex_fork_2');
-  assert.equal(codexCalls.at(-1).forkFromThreadId, 'thr_codex_base_1');
-
-  // 4. Direct-API forkWorker deep-clones messages without mutating source session
-  const { service: apiSvc, cwd: apiCwd } = makeDirectWorkerFixture(t, {
-    completeAgentTurnFn: async ({ messages }) => {
-      const lastUser = messages.filter(m => m.role === 'user').at(-1)?.content || '';
-      return {
-        ok: true,
-        text: `Reply:${lastUser}`,
-        thinking: '',
-        toolCalls: [],
-        serverToolCalls: [],
-        usage: { inputTokens: 15, outputTokens: 5, cachedInputTokens: 0 }
-      };
-    }
-  });
-  const apiBase = await apiSvc.runWorker({ prompt: 'Base API prompt', cwd: apiCwd, enableProviderWebSearch: false });
-  assert.equal(apiBase.ok, true, apiBase.error);
-  const beforeTurns = apiSvc.getSessionDetail({ sessionId: apiBase.sessionId }).session.turns.length;
-
-  const apiFork = await apiSvc.forkWorker({ forkFromSessionId: apiBase.sessionId, prompt: 'Forked API prompt', enableProviderWebSearch: false });
-  assert.equal(apiFork.ok, true, apiFork.error);
-  assert.notEqual(apiFork.sessionId, apiBase.sessionId);
-  assert.equal(apiFork.forkedFromSessionId, apiBase.sessionId);
-  assert.equal(apiSvc.getSessionDetail({ sessionId: apiBase.sessionId }).session.turns.length, beforeTurns, 'source session must remain unmutated after fork');
-  assert.equal(apiSvc.getSessionDetail({ sessionId: apiFork.sessionId }).session.turns.length, beforeTurns + 1);
-});
-
-test('lightweight isolation defaults to zero-worktree with changeAudit/allowedFiles and supports opt-in detached worktree auto-clean & preserve', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy-isolation-test-'));
-  const repoDir = join(dir, 'repo');
-  const dataDir = join(dir, 'data');
-  mkdirSync(repoDir, { recursive: true });
-  mkdirSync(dataDir, { recursive: true });
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-
-  const git = args => {
-    const res = spawnSync('git', args, { cwd: repoDir, encoding: 'utf8', shell: false });
-    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
-    return res.stdout.trim();
-  };
-  git(['init', '-b', 'main']);
-  git(['config', 'user.email', 'test@example.com']);
-  git(['config', 'user.name', 'Test User']);
-  writeFileSync(join(repoDir, 'allowed.txt'), 'v1\n', 'utf8');
-  writeFileSync(join(repoDir, 'other.txt'), 'v1\n', 'utf8');
-  git(['add', '.']);
-  git(['commit', '-m', 'init']);
-  // Pre-existing dirty change in main workspace must work seamlessly in default isolation="none"
-  writeFileSync(join(repoDir, 'preexisting-dirty.txt'), 'dirty\n', 'utf8');
-  writeFileSync(join(repoDir, 'other.txt'), 'v0\n');
-  writeFileSync(join(repoDir, ' other.txt'), 'v0\n');
-  writeFileSync(join(repoDir, 'untracked.txt'), 'v0\n');
-  writeFileSync(join(repoDir, 'removed.txt'), 'v0\n');
-
-  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
-    externalSubagents: true,
-    externalWorkerTarget: 'codex::gpt-6.2-sol',
-    externalPermission: 'workspace-write'
-  }), 'utf8');
-
-  let actionOnRun = () => {};
-  const svc = createExternalAgentService({
-    dataDir,
-    listCodexModelsFn: async () => ({
-      available: true,
-      path: '/fake/codex',
-      version: '0.172.0',
-      source: 'codex-cli',
-      fromPath: true,
-      hasCodexHome: true,
-      defaultModel: 'gpt-6.2-sol',
-      defaultEffort: 'high',
-      models: [{ model: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }]
-    }),
-    runCodexTurnFn: async opts => {
-      actionOnRun(opts.cwd);
-      return {
-        ok: true,
-        transport: 'app-server',
-        threadId: 'thr_iso_1',
-        resumeCommand: 'codex resume thr_iso_1',
-        text: 'Done',
-        steps: [{ index: 1, thinking: '', text: 'Done', toolCalls: [] }],
-        usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
-        touchedFiles: [],
-        totalAdded: 0,
-        totalRemoved: 0,
-        durationMs: 10
-      };
-    }
-  });
-
-  // 1. Default isolation='none': zero worktrees created, pre-existing dirty file not falsely blamed, out-of-scope edit flagged
-  actionOnRun = cwd => {
-    assert.equal(realpathSync(cwd), realpathSync(repoDir));
-    writeFileSync(join(cwd, 'allowed.txt'), 'v2\n', 'utf8');
-    writeFileSync(join(cwd, 'other.txt'), 'v2\n', 'utf8');
-    writeFileSync(join(cwd, ' other.txt'), 'v2\n');
-    writeFileSync(join(cwd, 'untracked.txt'), 'v2\n');
-    rmSync(join(cwd, 'removed.txt'));
-  };
-  const noneRes = await svc.runWorker({
-    prompt: 'Edit files directly',
-    cwd: repoDir,
-    permission: 'workspace-write',
-    allowedFiles: ['allowed.txt', ' other.txt']
-  });
-  assert.equal(noneRes.ok, true, noneRes.error);
-  assert.equal(noneRes.isolation, 'none');
-  assert.equal(noneRes.worktreePath, undefined);
-  assert.equal(noneRes.changeAudit.passed, false);
-  assert.deepEqual(noneRes.changeAudit.changedFiles, [' other.txt', 'allowed.txt', 'other.txt', 'removed.txt', 'untracked.txt']);
-  assert.deepEqual(noneRes.changeAudit.outOfScopeFiles, ['other.txt', 'removed.txt', 'untracked.txt']);
-  assert.equal(git(['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree ')).length, 1);
-
-  // 2. Opt-in isolation='worktree' with NO changes -> detached HEAD, zero new branches, auto-cleaned
-  let seenCleanWtCwd = '';
-  actionOnRun = cwd => { seenCleanWtCwd = cwd; };
-  const cleanWtRes = await svc.runWorker({
-    prompt: 'Inspect in detached worktree without editing',
-    cwd: repoDir,
-    permission: 'workspace-write',
-    isolation: 'worktree'
-  });
-  assert.equal(cleanWtRes.ok, true, cleanWtRes.error);
-  assert.equal(cleanWtRes.isolation, 'worktree');
-  assert.equal(cleanWtRes.worktreePath, undefined, 'unchanged detached worktree must be auto-cleaned');
-  assert.notEqual(seenCleanWtCwd, realpathSync(repoDir));
-  assert.equal(existsSync(seenCleanWtCwd), false);
-  assert.deepEqual(git(['branch', '--list']).split('\n').map(s => s.replace(/^\*\s*/, '').trim()).filter(Boolean), ['main']);
-
-  // 3. Opt-in isolation='worktree' WITH changes -> detached worktree preserved with changeAudit, zero new branches
-  let seenDirtyWtCwd = '';
-  actionOnRun = cwd => {
-    seenDirtyWtCwd = cwd;
-    writeFileSync(join(cwd, 'allowed.txt'), 'isolated-change\n', 'utf8');
-  };
-  const dirtyWtRes = await svc.runWorker({
-    prompt: 'Edit inside detached worktree',
-    cwd: repoDir,
-    permission: 'workspace-write',
-    isolation: 'worktree'
-  });
-  assert.equal(dirtyWtRes.ok, true, dirtyWtRes.error);
-  assert.equal(dirtyWtRes.isolation, 'worktree');
-  assert.ok(dirtyWtRes.worktreePath && existsSync(dirtyWtRes.worktreePath), 'modified worktree must be preserved');
-  assert.deepEqual(dirtyWtRes.changeAudit.changedFiles, ['allowed.txt']);
-  assert.deepEqual(git(['branch', '--list']).split('\n').map(s => s.replace(/^\*\s*/, '').trim()).filter(Boolean), ['main']);
-  // Cleanup preserved worktree before t.after removes repo
-  spawnSync('git', ['worktree', 'remove', '--force', seenDirtyWtCwd], { cwd: repoDir, shell: false });
-
-  for (const [isolation, edit, keepWorktree] of [
-    ['none', true, false],
-    ['worktree', true, false],
-    ['worktree', false, false],
-    ['worktree', false, true]
-  ]) {
-    await t.test(`failed worker audit (isolation=${isolation}, edit=${edit}, keepWorktree=${keepWorktree})`, async () => {
-      let workerCwd;
-      actionOnRun = cwd => {
-        workerCwd = cwd;
-        if (edit) writeFileSync(join(cwd, 'other.txt'), 'v3\n');
-        throw new Error('Worker failed after starting');
-      };
-      const result = await svc.runWorker({ prompt: 'Audit a failure', cwd: repoDir, isolation, keepWorktree, allowedFiles: ['allowed.txt'] });
-      assert.equal(result.ok, false);
-      assert.match(result.error, /Worker failed after starting/);
-      const { sessionId } = result;
-      const disk = JSON.parse(readFileSync(join(dataDir, 'external-workers', 'sessions', `${sessionId}.json`), 'utf8'));
-      const recent = svc.getWorkerStatus({ sessionId }).recent.find(row => row.sessionId === sessionId);
-      for (const record of [result, recent, disk]) {
-        assert.equal(record.status, 'failed');
-        assert.equal(record.isolation, isolation);
-        assert.deepEqual(record.changeAudit.changedFiles, edit ? ['other.txt'] : []);
-        assert.deepEqual(record.changeAudit.outOfScopeFiles, edit ? ['other.txt'] : []);
-        assert.equal(record.changeAudit.passed, !edit);
-        assert.deepEqual(record.changeAudit, result.changeAudit);
-        if (isolation === 'worktree' && (edit || keepWorktree)) {
-          assert.equal(realpathSync(record.worktreePath), realpathSync(workerCwd));
-        } else {
-          assert.equal(Object.hasOwn(record, 'worktreePath'), false);
-        }
-      }
-      assert.equal(existsSync(workerCwd), isolation === 'none' || edit || keepWorktree);
-    });
-  }
-});
-
-test('scripts/codex-dispatch.mjs non-MCP CLI binds parentConversationId via active-context, enforces configured Codex catalog, and supports models/ask/run/status/stop', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy-dispatch-cli-'));
-  const ws = join(dir, 'ws');
-  const dataDir = join(dir, 'data');
-  mkdirSync(ws, { recursive: true });
-  mkdirSync(join(dataDir, 'external-workers'), { recursive: true });
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-
-  const parsedArgs = parseDispatchArgs(['run', '--model', 'gpt-6.2-astra', '--effort', 'max', '--isolation', 'worktree', '--allowed-files', 'a.js,b.js', '--json', 'Check code']);
-  assert.equal(parsedArgs.command, 'run');
-  assert.equal(parsedArgs.flags.model, 'gpt-6.2-astra');
-  assert.equal(parsedArgs.flags.effort, 'max');
-  assert.equal(parsedArgs.flags.isolation, 'worktree');
-  assert.deepEqual(parsedArgs.flags.allowedFiles, ['a.js', 'b.js']);
-
-  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
-    externalSubagents: true,
-    externalWorkerTarget: 'codex::gpt-6.2-sol',
-    externalCodexEffort: 'high',
-    externalPermission: 'read-only'
-  }), 'utf8');
-  writeFileSync(join(dataDir, 'external-workers', 'active-context.json'), JSON.stringify({
-    version: 1,
-    pid: process.pid,
-    activeConversationId: 'conv-ide-999',
-    windows: [{ targetId: 'win-1', conversationId: 'conv-ide-999', focused: true, cwd: ws, updatedAt: Date.now() }],
-    updatedAt: Date.now()
-  }), 'utf8');
-
-  const svc = createExternalAgentService({
-    dataDir,
-    listCodexModelsFn: async () => ({
-      available: true,
-      path: '/fake/codex',
-      version: '0.172.0',
-      source: 'codex-cli',
-      fromPath: true,
-      hasCodexHome: true,
-      catalogSource: 'models-cache',
-      defaultModel: 'gpt-6.2-sol',
-      defaultEffort: 'high',
-      models: [
-        {
-          model: 'gpt-6.2-sol',
-          displayName: 'GPT-6.2-Sol',
-          isDefault: true,
-          defaultReasoningEffort: 'high',
-          supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }]
-        }
-      ]
-    }),
-    runCodexTurnFn: async opts => ({
-      ok: true,
-      transport: 'app-server',
-      threadId: 'thr_cli_1',
-      resumeCommand: 'codex resume thr_cli_1',
-      actualModel: opts.model || 'gpt-6.2-sol',
-      actualReasoningEffort: opts.reasoningEffort || 'high',
-      text: `CLI:${opts.prompt}`,
-      steps: [{ index: 1, thinking: '', text: `CLI:${opts.prompt}`, toolCalls: [] }],
-      usage: { inputTokens: 12, cachedInputTokens: 0, outputTokens: 6, totalTokens: 18 },
-      touchedFiles: [],
-      totalAdded: 0,
-      totalRemoved: 0,
-      durationMs: 12
-    })
-  });
-
-  const makeBuffers = () => {
-    let out = '';
-    let err = '';
-    return {
-      stdout: { write: s => { out += String(s); } },
-      stderr: { write: s => { err += String(s); } },
-      getOut: () => out,
-      getErr: () => err
-    };
-  };
-
-  const cliEnv = {};
-  assert.match(formatUsageText(), /--permission <mode>\s+read-only \| workspace-write \| workspace-exec\n/);
-
-  // 1. models --json
-  const bModels = makeBuffers();
-  const modelsRes = await runDispatchCli(['models', '--data-dir', dataDir, '--json'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bModels.stdout, stderr: bModels.stderr });
-  assert.equal(modelsRes.exitCode, 0);
-  const modelsJson = JSON.parse(bModels.getOut());
-  assert.equal(modelsJson.codex.catalogSource, 'models-cache');
-  assert.equal(modelsJson.codex.models[0].model, 'gpt-6.2-sol');
-
-  // 2. Unconfigured model rejected when enforceConfiguredCatalog is active (default)
-  const bBadModel = makeBuffers();
-  const badModelRes = await runDispatchCli(['run', '--data-dir', dataDir, '--cwd', ws, '--model', 'unconfigured-model', '--json', 'Hi'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bBadModel.stdout, stderr: bBadModel.stderr });
-  assert.equal(badModelRes.exitCode, 1);
-  assert.equal(JSON.parse(bBadModel.getOut()).code, 'codex-model-not-configured');
-
-  // 3. Unsupported effort rejected
-  const bBadEffort = makeBuffers();
-  const badEffortRes = await runDispatchCli(['run', '--data-dir', dataDir, '--cwd', ws, '--model', 'gpt-6.2-sol', '--effort', 'ultra', '--json', 'Hi'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bBadEffort.stdout, stderr: bBadEffort.stderr });
-  assert.equal(badEffortRes.exitCode, 1);
-  assert.equal(JSON.parse(bBadEffort.getOut()).code, 'codex-effort-not-supported');
-
-  // 4. Valid run binds automatically to IDE parentConversationId via active-context.json
-  const bRun = makeBuffers();
-  const runRes = await runDispatchCli(['run', '--data-dir', dataDir, '--cwd', ws, '--role', 'Review Worker', '--json', 'Review diff'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bRun.stdout, stderr: bRun.stderr });
-  assert.equal(runRes.exitCode, 0);
-  const runJson = JSON.parse(bRun.getOut());
-  assert.equal(runJson.ok, true);
-  assert.equal(runJson.transport, 'app-server');
-  assert.equal(runJson.parentConversationId, 'conv-ide-999');
-  assert.equal(runJson.text, 'CLI:Review diff');
-
-  // 5. status --json locates the session persisted to shared Powertools state
-  const bStatus = makeBuffers();
-  const statusRes = await runDispatchCli(['status', '--data-dir', dataDir, '--session', runJson.sessionId, '--json'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bStatus.stdout, stderr: bStatus.stderr });
-  assert.equal(statusRes.exitCode, 0);
-  assert.equal(JSON.parse(bStatus.getOut()).found, true);
-
-  // 6. ask --json works cleanly
-  const bAsk = makeBuffers();
-  const askRes = await runDispatchCli(['ask', '--data-dir', dataDir, '--cwd', ws, '--json', 'Quick check'], { service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: bAsk.stdout, stderr: bAsk.stderr });
-  assert.equal(askRes.exitCode, 0);
-  assert.equal(JSON.parse(bAsk.getOut()).text, 'CLI:Quick check');
-
-  for (const mode of [[], ['--quiet'], ['--json']]) {
-    const buf = makeBuffers();
-    const run = await runDispatchCli(['run', '--data-dir', dataDir, '--cwd', ws, '--permission', 'workspace-exec', ...mode, 'Check permissions'], {
-      service: svc, home: dir, env: cliEnv, bindSignals: false, stdout: buf.stdout, stderr: buf.stderr
-    });
-    assert.equal(run.exitCode, 0);
-    assert.equal(run.result.permissionClamped, true);
-    assert.equal(run.result.effectivePermission, 'read-only');
-    if (!mode.length) {
-      assert.match(buf.getErr(), /permission[^\n]*read-only[^\n]*Settings/i);
-    } else {
-      assert.doesNotMatch(buf.getErr(), /permission/i);
-    }
-  }
-});
-
-test('codex-dispatch stop writes a cross-process abort marker and preserves the interrupted worker audit', async t => {
-  const started = Promise.withResolvers();
-  const { cwd, dataDir, service, readSession } = makeDirectWorkerFixture(t, {
-    permission: 'workspace-write',
-    completeAgentTurnFn: async ({ signal }) => {
-      writeFileSync(join(cwd, 'partial.txt'), 'partial edit\n');
-      started.resolve();
-      await delay(5000, null, { signal });
-      return { ok: true, text: 'Worker completed without receiving the stop' };
-    }
-  });
-  assert.equal(spawnSync('git', ['init', '-q'], { cwd }).status, 0);
-  const sessionId = 'ext_dispatch_stop';
-  const cleanup = new AbortController();
-  const worker = service.runWorker({
-    initialSessionId: sessionId, prompt: 'Wait for stop', cwd, allowedFiles: ['allowed.txt'], signal: cleanup.signal
-  });
-  try {
-    await Promise.race([started.promise, worker]);
-    assert.equal(readSession(sessionId).status, 'running');
-    const stop = spawnSync(process.execPath, ['scripts/codex-dispatch.mjs', 'stop', sessionId, '--json', '--data-dir', dataDir], {
-      encoding: 'utf8', timeout: 5000
-    });
-    assert.equal(stop.status, 0, stop.stderr || stop.stdout);
-    const result = JSON.parse(stop.stdout);
-    assert.equal(result.ok, true);
-    assert.equal(result.inProcess, false);
-    const marker = JSON.parse(readFileSync(join(dataDir, 'external-workers', 'abort', `${sessionId}.abort`), 'utf8'));
-    assert.equal(marker.sessionId, sessionId);
-    assert.equal(marker.byPid, stop.pid);
-
-    const aborted = await worker;
-    assert.equal(aborted.ok, false);
-    assert.equal(aborted.status, 'aborted');
-    assert.equal(aborted.isolation, 'none');
-    assert.deepEqual(aborted.changeAudit.changedFiles, ['partial.txt']);
-    assert.deepEqual(aborted.changeAudit.outOfScopeFiles, ['partial.txt']);
-    assert.equal(aborted.changeAudit.passed, false);
-    for (const record of [readSession(sessionId), service.getWorkerStatus({ sessionId }).worker]) {
-      assert.equal(record.status, 'aborted');
-      assert.equal(record.isolation, 'none');
-      assert.equal(Object.hasOwn(record, 'worktreePath'), false);
-      assert.deepEqual(record.changeAudit, aborted.changeAudit);
-    }
-  } finally {
-    cleanup.abort();
-    await worker;
-  }
-});
-
-test('getSessionDetail reports a stall from the last event only while a session is running', t => {
-  const { dataDir, sessionPath } = makeDirectWorkerFixture(t);
-  const sessionId = 'ext_stall_detail';
-  const path = sessionPath(sessionId);
-  mkdirSync(join(dataDir, 'external-workers', 'sessions'), { recursive: true });
-  const nowMs = 1_000_000;
-  const service = createExternalAgentService({ dataDir, now: () => nowMs });
-  const record = { sessionId, status: 'running', phase: 'tool', activeAction: 'Read file', lastEventAt: nowMs - 195_000, updatedAt: nowMs };
-  writeFileSync(path, JSON.stringify(record));
-  const { session } = service.getSessionDetail({ sessionId });
-  assert.equal(session.stalled, true);
-  assert.equal(session.silentMs, 195_000);
-  assert.match(session.stallWarning, /195s.*Read file/);
-  for (const patch of [{ lastEventAt: nowMs }, { status: 'completed' }]) {
-    writeFileSync(path, JSON.stringify({ ...record, ...patch }));
-    assert.equal(Object.hasOwn(service.getSessionDetail({ sessionId }).session, 'stalled'), false);
-  }
 });

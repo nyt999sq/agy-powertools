@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import crypto, { createHash } from 'node:crypto';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
-import { crc32, deflateRawSync } from 'node:zlib';
+import zlib, { crc32, deflateRawSync } from 'node:zlib';
 import { JSDOM } from 'jsdom';
 import JSZip from 'jszip';
 
@@ -25,12 +26,14 @@ import {
   parseSpreadsheetFile,
   parseXlsxBuffer,
   readDocxChunkBase64,
+  readValidatedDocxFile,
   readZipEntries,
   resolveWorkspaceScopedFilePath,
   statOfficeFile
 } from '../lib/office-preview.mjs';
 import { createOfficePreviewRequestHandler, renderOfficePreviewHtml } from '../lib/sidecar-office-ui.mjs';
 import { startNativeIntegration } from '../lib/native-host.mjs';
+import { createLocalHtmlPreviewStore } from '../lib/local-html-preview.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
 import { startSidecarWebUi } from '../lib/sidecar-ui.mjs';
 
@@ -83,7 +86,7 @@ function buildZip(entries, { overrideUncompressedSize } = {}) {
   return Buffer.concat([...locals, cd, eocd]);
 }
 
-function buildSampleXlsx() {
+function buildSampleXlsx({ firstSheet } = {}) {
   const workbookXml = `<?xml version="1.0" encoding="UTF-8"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <workbookPr date1904="0"/>
@@ -152,7 +155,7 @@ function buildSampleXlsx() {
     { name: 'xl/_rels/workbook.xml.rels', data: relsXml },
     { name: 'xl/sharedStrings.xml', data: sstXml },
     { name: 'xl/styles.xml', data: stylesXml },
-    { name: 'xl/worksheets/sheet1.xml', data: sheet1Xml },
+    { name: 'xl/worksheets/sheet1.xml', data: firstSheet ?? sheet1Xml },
     { name: 'xl/worksheets/sheet2.xml', data: sheet2Xml }
   ]);
 }
@@ -204,6 +207,7 @@ test('classifyOfficeFile accepts only native preview formats and columnIndexToLe
 test('parseXlsxBuffer decodes multi-sheet, shared strings, formulas, merges, dates, and search', () => {
   const xlsx = buildSampleXlsx();
   const s1 = parseXlsxBuffer(xlsx, { sheetIndex: 0 });
+  assert.equal(s1.previewCols, undefined);
   assert.equal(s1.sheets.length, 2);
   assert.equal(s1.sheets[1].hidden, true);
   assert.equal(s1.activeSheetName, 'Summary');
@@ -228,6 +232,40 @@ test('parseXlsxBuffer decodes multi-sheet, shared strings, formulas, merges, dat
   const s2 = parseXlsxBuffer(xlsx, { sheetIndex: 1 });
   assert.equal(s2.activeSheetName, 'Details');
   assert.equal(s2.rows[0].cells[0].v, 'Second Sheet');
+});
+
+test('sparse XLSX cell and merge at XFD1000 keep the dense page bounded', () => {
+  for (const farContent of [
+    '<sheetData><row r="1000"><c r="XFD1000" t="inlineStr"><is><t>Hidden</t></is></c></row></sheetData>',
+    '<sheetData/><mergeCells><mergeCell ref="A999:XFD1000"/><mergeCell ref="XFC998:XFD998"/></mergeCells>'
+  ]) {
+    const xlsx = buildSampleXlsx({ firstSheet: `<worksheet>${farContent}</worksheet>` });
+    assert.ok(xlsx.length < 2500);
+    const data = parseXlsxBuffer(xlsx, { rowLimit: 1000 });
+    assert.equal(data.totalRows, 1000);
+    assert.equal(data.totalCols, 16384);
+    assert.equal(data.previewCols, 256);
+    assert.equal(data.rows.length, 1000);
+    assert.ok(data.rows.every(row => row.cells.length === 256));
+    assert.ok(Buffer.byteLength(JSON.stringify(data)) < 1_350_000);
+    assert.deepEqual(data.merges, farContent.includes('mergeCell') ? [{ sr: 998, sc: 0, er: 999, ec: 255 }] : []);
+    assert.equal(parseXlsxBuffer(xlsx, { query: 'Hidden' }).matchedRows, 0);
+  }
+});
+
+test('XLSX validates every compressed entry and inflates each exactly once', t => {
+  const xlsx = buildSampleXlsx();
+  const entries = readZipEntries(xlsx);
+  const inflate = t.mock.method(zlib, 'inflateRawSync');
+  syncBuiltinESMExports();
+  try {
+    assert.equal(parseXlsxBuffer(xlsx).activeSheetName, 'Summary');
+    const offsets = inflate.mock.calls.map(call => call.arguments[0].byteOffset - xlsx.byteOffset).sort((a, b) => a - b);
+    assert.deepEqual(offsets, [...entries.values()].map(entry => entry.dataStart).sort((a, b) => a - b));
+  } finally {
+    inflate.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('parseDelimitedBuffer handles BOM, semicolon delimiter, quoted newlines, and escaping', () => {
@@ -349,6 +387,163 @@ test('DOCX chunks serve only validated bytes matching the metadata digest', () =
   }
 });
 
+test('DOCX metadata and chunks read and hash once per file version', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-office-docx-cache-'));
+  const scope = { allowedWorkspaceRoots: [root] };
+  const file = join(root, 'multi.docx');
+  const docx = buildZip([
+    { name: 'word/document.xml', data: '<doc/>' },
+    { name: 'word/media/sample.bin', data: Buffer.alloc(1200 * 1024, 42), compress: false }
+  ]);
+  const initialTime = new Date('2025-01-10T12:00:00Z');
+  writeFileSync(file, docx);
+  utimesSync(file, initialTime, initialTime);
+  const read = t.mock.method(fs, 'readSync');
+  const hash = t.mock.method(crypto, 'createHash');
+  syncBuiltinESMExports();
+  try {
+    const meta = inspectDocxFile(file, scope);
+    const chunkOptions = { ...scope, contentHash: meta.contentHash };
+    const parts = [];
+    for (let offset = 0; offset < meta.size;) {
+      const chunk = readDocxChunkBase64(file, { ...chunkOptions, offset });
+      parts.push(Buffer.from(chunk.chunkBase64, 'base64'));
+      offset = chunk.nextOffset;
+    }
+    assert.equal(parts.length, 3);
+    assert.deepEqual(Buffer.concat(parts), docx);
+    assert.equal(read.mock.calls.reduce((bytes, call) => bytes + call.result, 0), docx.length);
+    assert.deepEqual(hash.mock.calls.map(call => call.arguments), [['sha256']]);
+    readValidatedDocxFile(file, scope).buffer[0] = 0;
+    assert.equal(Buffer.from(readDocxChunkBase64(file, chunkOptions).chunkBase64, 'base64')[0], docx[0]);
+    assert.throws(() => readDocxChunkBase64(file, { contentHash: meta.contentHash }), /工作区/);
+    assert.equal(hash.mock.callCount(), 1);
+
+    const changedTime = new Date('2025-01-10T13:00:00Z');
+    utimesSync(file, changedTime, changedTime);
+    assert.equal(readDocxChunkBase64(file, chunkOptions).mtimeMs, changedTime.getTime());
+    assert.equal(read.mock.calls.reduce((bytes, call) => bytes + call.result, 0), 2 * docx.length);
+    assert.equal(hash.mock.callCount(), 2);
+
+    const replacement = buildSampleDocx();
+    writeFileSync(file, replacement);
+    utimesSync(file, changedTime, changedTime);
+    assert.throws(() => readDocxChunkBase64(file, chunkOptions), /重新加载/);
+    assert.equal(inspectDocxFile(file, scope).size, replacement.length);
+    assert.equal(read.mock.calls.reduce((bytes, call) => bytes + call.result, 0), 2 * docx.length + replacement.length);
+    assert.equal(hash.mock.callCount(), 3);
+    rmSync(file);
+    assert.throws(() => inspectDocxFile(file, scope), { code: 'ENOENT' });
+    assert.equal(hash.mock.callCount(), 3);
+  } finally {
+    read.mock.restore();
+    hash.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('DOCX snapshot cache expires entries and retains at most two documents', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-office-docx-cache-limits-'));
+  const scope = { allowedWorkspaceRoots: [root] };
+  const files = ['one.docx', 'two.docx', 'three.docx'].map(name => join(root, name));
+  const docx = buildSampleDocx();
+  for (const file of files) writeFileSync(file, docx);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const hash = t.mock.method(crypto, 'createHash');
+  syncBuiltinESMExports();
+  try {
+    inspectDocxFile(files[0], scope);
+    inspectDocxFile(files[1], scope);
+    inspectDocxFile(files[0], scope);
+    inspectDocxFile(files[2], scope);
+    inspectDocxFile(files[0], scope);
+    assert.equal(hash.mock.callCount(), 3);
+    inspectDocxFile(files[1], scope);
+    assert.equal(hash.mock.callCount(), 4);
+    now += 31_000;
+    inspectDocxFile(files[0], scope);
+    assert.equal(hash.mock.callCount(), 5);
+  } finally {
+    hash.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Sidecar bounds spreadsheet rendering and flushes debounced search on Enter and Clear', async t => {
+  const files = ['demo.xlsx', 'other.xlsx'].map(name => ({
+    path: '/' + name, uri: 'file:///' + name, name, relativePath: name,
+    format: 'xlsx', kind: 'spreadsheet', mtimeMs: 0, size: 100
+  }));
+  const requests = [];
+  const timers = new Map();
+  let timerId = 0;
+  const dom = new JSDOM(renderOfficePreviewHtml({ language: 'en' }), {
+    url: 'http://localhost/office-preview?file=/demo.xlsx',
+    runScripts: 'dangerously',
+    beforeParse(window) {
+      window.fetch = async (url, options) => {
+        if (url === '/api/office/list') return { ok: true, json: async () => ({ files, hasWorkspace: true }) };
+        assert.equal(url, '/api/office/excel');
+        requests.push(JSON.parse(options.body));
+        return { ok: true, json: async () => ({
+          totalCols: 16384, previewCols: 256, totalRows: 1, matchedRows: 1, rows: [{ index: 0, cells: [] }]
+        }) };
+      };
+      window.setTimeout = (fn, delay) => {
+        timers.set(++timerId, { fn, delay });
+        return timerId;
+      };
+      window.clearTimeout = id => timers.delete(id);
+    }
+  });
+  t.after(() => dom.window.close());
+  const { document, Event, KeyboardEvent } = dom.window;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(document.querySelectorAll('.sheet-grid th').length, 257);
+  assert.equal(document.querySelectorAll('.sheet-grid td').length, 257);
+  assert.equal(document.getElementById('columns-info').textContent, 'Showing first 256 of 16384 columns');
+  document.getElementById('sheet-search-toggle').click();
+  const input = document.getElementById('sheet-search');
+  const type = value => {
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const queries = () => requests.map(request => request.query);
+  for (const value of ['a', 'ab', 'abc']) type(value);
+  assert.deepEqual(queries(), ['']);
+  assert.equal(timers.size, 1);
+  const [{ fn, delay }] = timers.values();
+  assert.equal(delay, 175);
+  fn();
+  assert.deepEqual(queries(), ['', 'abc']);
+  type('enter');
+  input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true }));
+  assert.equal(timers.size, 1);
+  input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+  assert.deepEqual(queries(), ['', 'abc', 'enter']);
+  assert.equal(timers.size, 0);
+  type('clear before debounce');
+  document.getElementById('sheet-search-clear').click();
+  assert.deepEqual(queries(), ['', 'abc', 'enter', '']);
+  assert.equal(timers.size, 0);
+
+  document.getElementById('sheet-search-toggle').click();
+  type('pending on file change');
+  document.querySelectorAll('#file-list button')[1].click();
+  assert.equal(timers.size, 0);
+  assert.equal(requests.at(-1).file, '/other.xlsx');
+  assert.equal(requests.at(-1).query, '');
+  document.getElementById('sheet-search-toggle').click();
+  type('pending on page hide');
+  assert.equal(timers.size, 1);
+  dom.window.dispatchEvent(new Event('pagehide'));
+  assert.equal(timers.size, 0);
+  await new Promise(resolve => setImmediate(resolve));
+});
+
 test('Sidecar enforces auth, host roots and live settings on all routes', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-office-http-'));
   const workspace = join(root, 'workspace');
@@ -419,7 +614,7 @@ test('Sidecar enforces auth, host roots and live settings on all routes', async 
     const list = await (await post('list', supplied)).json();
     assert.equal(list.hasWorkspace, true);
     assert.deepEqual(list.files.map(file => file.name).sort(), ['budget.xlsx', 'plan.docx']);
-    assert.ok(list.files.every(file => file.path.startsWith(workspace)));
+    assert.ok(list.files.every(file => file.path.startsWith(realpathSync(workspace))));
     for (const route of ['stat', 'excel', 'open', 'reveal']) {
       assert.equal((await post(route, { ...supplied, file: foreignDocx })).status, 403);
     }
@@ -433,7 +628,7 @@ test('Sidecar enforces auth, host roots and live settings on all routes', async 
     assert.equal(docxResponse.status, 200);
     assert.deepEqual(Buffer.from(await docxResponse.arrayBuffer()), readFileSync(docx));
     assert.equal((await post('open', { file: docx })).status, 200);
-    assert.deepEqual(opened, [{ uri: pathToFileURL(docx).href, action: 'open' }]);
+    assert.deepEqual(opened, [{ uri: pathToFileURL(realpathSync(docx)).href, action: 'open' }]);
 
     officeEnabled = false;
     for (const route of ['list', 'stat', 'excel', 'open', 'reveal']) {
@@ -710,9 +905,9 @@ function createMockElement(tagName, { id = '', className = '', attrs = {}, style
   return el;
 }
 
-test('native preview targets stable Tabs, pauses hidden watches, and cancels stale DOCX mounts', async () => {
+test('native preview bounds spreadsheet rendering, debounces search, and manages tab lifecycles', async () => {
   const code = readFileSync('lib/native-office-preview.js', 'utf8');
-  const timers = new Set();
+  const timers = new Map();
   const intervals = new Map();
   let nextTimerId = 0;
   const listeners = new Set();
@@ -758,6 +953,7 @@ test('native preview targets stable Tabs, pauses hidden watches, and cancels sta
 
   let renderCount = 0;
   let unmountCount = 0;
+  let styleWrites = 0;
   const ctx = vm.createContext({
     __agyLoadOfficeVendor: () => ({}),
     React: {
@@ -769,7 +965,7 @@ test('native preview targets stable Tabs, pauses hidden watches, and cancels sta
     ReactDOM: {
       createRoot: container => ({
         render(view) { renderCount++; container._view = view; },
-        unmount() { unmountCount++; container._unmounted = true; }
+        unmount() { unmountCount++; container._cleanup?.(); container._unmounted = true; }
       })
     },
     document: {
@@ -777,7 +973,16 @@ test('native preview targets stable Tabs, pauses hidden watches, and cancels sta
       body,
       documentElement: docRoot,
       getElementById: id => docRoot.querySelectorAll('style,div').find(n => n.id === id) || null,
-      createElement: tag => createMockElement(tag),
+      createElement(tag) {
+        const element = createMockElement(tag);
+        if (tag === 'style') {
+          Object.defineProperties(element, {
+            isConnected: { get: () => element.parentElement === head },
+            textContent: { set: () => { styleWrites++; } }
+          });
+        }
+        return element;
+      },
       querySelector: sel => docRoot.querySelector(sel),
       querySelectorAll: sel => docRoot.querySelectorAll(sel),
       addEventListener: (type, fn, opts) => {
@@ -795,7 +1000,7 @@ test('native preview targets stable Tabs, pauses hidden watches, and cancels sta
     URLSearchParams,
     Map,
     Set,
-    setTimeout(fn) { const id = ++nextTimerId; timers.add(id); return id; },
+    setTimeout(fn, delay) { const id = ++nextTimerId; timers.set(id, { fn, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
     setInterval(fn, delay) { const id = ++nextTimerId; intervals.set(id, { fn, delay }); return id; },
     clearInterval(id) { intervals.delete(id); },
@@ -834,6 +1039,84 @@ test('native preview targets stable Tabs, pauses hidden watches, and cancels sta
   assert.equal(host.children.length, 1);
   assert.equal(editorCell.classList.contains('agy-op-rel-host'), true);
   const workbookView = host.children[0]._view;
+
+  const heartbeat = [...intervals.values()].find(timer => timer.delay === 500);
+  heartbeat.fn();
+  heartbeat.fn();
+  assert.equal(styleWrites, 1);
+  ctx.document.getElementById('agy-office-preview-styles').remove();
+  heartbeat.fn();
+  assert.equal(styleWrites, 2);
+
+  const queries = [];
+  const data = { totalCols: 16384, previewCols: 256, totalRows: 1, matchedRows: 1, rows: [{ index: 0, cells: [] }] };
+  api.sync({ request: async (method, args) => {
+    assert.equal(method, 'office.parseExcel');
+    queries.push(args.query);
+    return data;
+  } });
+  const originalHooks = { ...ctx.React };
+  const state = [];
+  const refs = [];
+  let stateIndex;
+  let refIndex;
+  let effects;
+  let loadDeps;
+  ctx.React.useState = initial => {
+    const index = stateIndex++;
+    if (!(index in state)) state[index] = typeof initial === 'function' ? initial() : initial;
+    return [state[index], value => { state[index] = typeof value === 'function' ? value(state[index]) : value; }];
+  };
+  ctx.React.useRef = initial => refs[refIndex++] ??= { current: initial };
+  ctx.React.useEffect = (fn, deps) => effects.push({ fn, deps });
+  const viewNodes = item => Array.isArray(item) ? item.flatMap(viewNodes) :
+    item?.type ? [item, ...item.children.flatMap(viewNodes)] : [];
+  const renderWorkbook = () => {
+    stateIndex = refIndex = 0;
+    effects = [];
+    const nodes = viewNodes(workbookView.type(workbookView.props));
+    const load = effects[1];
+    if (!loadDeps || load.deps.some((value, index) => value !== loadDeps[index])) {
+      loadDeps = load.deps;
+      load.fn();
+    }
+    return nodes;
+  };
+  renderWorkbook();
+  host.children[0]._cleanup = effects.at(-1).fn();
+  await new Promise(resolve => setImmediate(resolve));
+  let nodes = renderWorkbook();
+  assert.equal(nodes.filter(node => node.type === 'th').length, 257);
+  assert.equal(nodes.filter(node => node.type === 'td').length, 257);
+  assert.ok(nodes.some(node => node.children.includes('显示前 256 列，共 16384 列')));
+  nodes.find(node => node.props?.['data-testid'] === 'agy-office-search-toggle').props.onClick();
+  const input = renderWorkbook().find(node => node.type === 'input');
+  const type = value => input.props.onChange({ target: { value } });
+  const searchTimers = () => [...timers].filter(([, timer]) => timer.delay === 175);
+  for (const value of ['a', 'ab', 'abc']) type(value);
+  renderWorkbook();
+  assert.deepEqual(queries, ['']);
+  const [[searchTimerId, searchTimer]] = searchTimers();
+  assert.equal(searchTimers().length, 1);
+  timers.delete(searchTimerId);
+  searchTimer.fn();
+  renderWorkbook();
+  assert.deepEqual(queries, ['', 'abc']);
+  type('enter');
+  input.props.onKeyDown({ key: 'Enter', target: { value: 'enter' }, preventDefault() {} });
+  nodes = renderWorkbook();
+  assert.deepEqual(queries, ['', 'abc', 'enter']);
+  assert.equal(searchTimers().length, 0);
+  type('clear before debounce');
+  nodes.find(node => node.props?.['aria-label'] === '清除搜索').props.onClick();
+  nodes = renderWorkbook();
+  assert.deepEqual(queries, ['', 'abc', 'enter', '']);
+  assert.equal(searchTimers().length, 0);
+  nodes.find(node => node.props?.['data-testid'] === 'agy-office-search-toggle').props.onClick();
+  renderWorkbook().find(node => node.type === 'input').props.onChange({ target: { value: 'pending on close' } });
+  assert.equal(searchTimers().length, 1);
+  Object.assign(ctx.React, originalHooks);
+
   const watched = [];
   let finishWatch;
   workbookView.props.lifecycle.watch(async isCurrent => {
@@ -885,6 +1168,7 @@ test('native preview targets stable Tabs, pauses hidden watches, and cancels sta
   assert.equal(api.sync(), true);
   assert.equal(unmountCount, 1);
   assert.equal(host.children.length, 1);
+  assert.equal(searchTimers().length, 0);
 
   // A missing editor anchor must leave the native file editor untouched.
   subbar.remove();
@@ -951,6 +1235,133 @@ test('native preview targets stable Tabs, pauses hidden watches, and cancels sta
   assert.equal(editorCell.classList.contains('agy-op-rel-host'), false);
   assert.equal(ctx.document.getElementById('agy-office-preview-styles'), null);
   assert.equal(ctx.__agyLoadOfficeVendor, undefined);
+});
+
+test('native preview mounts fallback body without split container, rejects multi-split/subbar, and dispatches openNativeTabOrSync object payloads', () => {
+  const code = readFileSync('lib/native-office-preview.js', 'utf8');
+  const head = createMockElement('head');
+  const body = createMockElement('body');
+  const docRoot = createMockElement('html');
+  docRoot.appendChild(head);
+  docRoot.appendChild(body);
+
+  const rightPane = createMockElement('div', { className: 'relative flex-1 flex min-w-0 h-full' });
+  const tabBar = createMockElement('div', { className: 'border-b flex' });
+  let existingClicks = 0;
+  const tabDocx = createMockElement('button', {
+    className: 'bg-secondary',
+    attrs: { 'data-tab-id': 'file__/Users/test/Desktop/报告.docx', title: '报告.docx' }
+  });
+  tabDocx.click = () => { existingClicks++; };
+  tabBar.appendChild(tabDocx);
+
+  const subbar = createMockElement('div', { className: 'group/file-row px-2' });
+  const fallbackBody = createMockElement('div');
+  rightPane.appendChild(tabBar);
+  rightPane.appendChild(subbar);
+  rightPane.appendChild(fallbackBody);
+  body.appendChild(rightPane);
+
+  const ctx = vm.createContext({
+    __agyLoadOfficeVendor: () => ({}),
+    React: {
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useState: init => [typeof init === 'function' ? init() : init, () => {}],
+      useEffect: () => {},
+      useRef: init => ({ current: init })
+    },
+    ReactDOM: {
+      createRoot: container => ({
+        render(view) { container._view = view; },
+        unmount() {}
+      })
+    },
+    document: {
+      head,
+      body,
+      documentElement: docRoot,
+      getElementById: id => docRoot.querySelectorAll('style,div').find(n => n.id === id) || null,
+      createElement: tag => createMockElement(tag),
+      querySelector: sel => docRoot.querySelector(sel),
+      querySelectorAll: sel => docRoot.querySelectorAll(sel),
+      addEventListener() {}
+    },
+    location: { search: '' },
+    history: { pushState() {}, replaceState() {} },
+    getComputedStyle: () => ({ position: 'static' }),
+    AbortController,
+    atob,
+    URL,
+    URLSearchParams,
+    Map,
+    Set,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    addEventListener() {}
+  });
+  ctx.globalThis = ctx;
+
+  vm.runInContext(code, ctx);
+  const api = ctx.__agyOfficePreview;
+  const { findEditorBodyCell } = api._internals;
+
+  // Mount into the fallback body and ignore editor-like elements inside the preview host.
+  assert.equal(findEditorBodyCell(rightPane), fallbackBody);
+  assert.equal(api.sync({ options: { enabled: true, officePreview: true }, text: zh => zh }), true);
+  const mountedHost = fallbackBody.children.find(c => c.dataset?.agyPowertoolsRoot === 'office-preview-host');
+  assert.ok(mountedHost);
+  mountedHost.appendChild(createMockElement('div', { style: { cssText: 'container-type: size' } }));
+  mountedHost.appendChild(createMockElement('div', { className: 'group/file-row' }));
+  assert.equal(findEditorBodyCell(rightPane), fallbackBody);
+  assert.equal(api.sync(), true);
+
+  // Multiple native split containers are ambiguous.
+  const splitA = createMockElement('div', { style: { cssText: 'container-type: size' } });
+  const splitB = createMockElement('div', { style: { cssText: 'container-type: size' } });
+  splitA.appendChild(createMockElement('div'));
+  splitB.appendChild(createMockElement('div'));
+  fallbackBody.appendChild(splitA);
+  fallbackBody.appendChild(splitB);
+  assert.equal(findEditorBodyCell(rightPane), null);
+  assert.equal(api.sync(), false);
+
+  // Multiple native file rows are also ambiguous.
+  splitB.remove();
+  assert.equal(findEditorBodyCell(rightPane), splitA.firstElementChild);
+  const extraSubbar = createMockElement('div', { className: 'group/file-row px-2' });
+  rightPane.appendChild(extraSubbar);
+  assert.equal(findEditorBodyCell(rightPane), null);
+  extraSubbar.remove();
+
+  // Reuse existing tabs and resolve SVG sources to a clickable ancestor.
+  assert.equal(api.openNativeTabOrSync({ uri: 'file:///Users/test/Desktop/报告.docx' }), true);
+  assert.equal(existingClicks, 1);
+
+  let rowClicks = 0;
+  const treeItem = {
+    click() { rowClicks++; },
+    closest: () => null
+  };
+  const svgIconChild = {
+    closest: sel => String(sel).includes('[role="treeitem"]') ? treeItem : null
+  };
+  assert.equal(api.openNativeTabOrSync({
+    uri: 'file:///Users/test/Desktop/fresh.xlsx',
+    source: svgIconChild
+  }), true);
+  assert.equal(rowClicks, 1);
+
+  let staleClicks = 0;
+  assert.equal(api.openNativeTabOrSync({
+    uri: 'file:///Users/test/Desktop/stale.xlsx',
+    source: { isConnected: false, click() { staleClicks++; }, closest: () => null }
+  }), false);
+  assert.equal(staleClicks, 0);
+
+  api.dispose();
 });
 
 test('parseXlsxBuffer handles self-closing empty cells/rows/t tags, escaped currency, and locale currency brackets', () => {
@@ -1037,7 +1448,7 @@ test('parseDelimitedBuffer decodes GB18030 Chinese CSV bytes cleanly', () => {
   assert.equal(parsed.rows[1].cells[1].v, '123');
 });
 
-test('startNativeIntegration gates office.ensureLoaded & OFFICE_PREVIEW_RPC_METHODS on officePreview, blocks SSH fail-closed, and enforces host-owned workspace roots', async () => {
+test('native host scopes Office RPCs and re-probes local-only access after renderer reloads', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-office-host-'));
   const dataDir = join(root, 'data');
   const wsDir = join(root, 'workspace');
@@ -1048,18 +1459,22 @@ test('startNativeIntegration gates office.ensureLoaded & OFFICE_PREVIEW_RPC_METH
 
   const insideCsv = join(wsDir, 'sales.csv');
   const outsideCsv = join(outsideDir, 'secret.csv');
+  const htmlFile = join(wsDir, 'index.html');
   writeFileSync(insideCsv, 'Item,Qty\nBook,3\n', 'utf8');
   writeFileSync(outsideCsv, 'Secret,Value\nToken,xyz\n', 'utf8');
+  writeFileSync(htmlFile, '<!doctype html><title>Local preview</title>', 'utf8');
 
   const portFile = join(root, 'DevToolsActivePort');
   writeFileSync(portFile, '19222\n/devtools/browser\n', 'utf8');
   const settings = createSettingsStore(dataDir);
   const origin = 'https://127.0.0.1:41999';
   let currentTitle = 'Project - Antigravity';
-  let currentSshKind = '';
-  let currentSshHost = '';
+  let currentSshKind = 'local';
+  let contextId = 1;
   let receiveEvent = null;
   let lastReply = null;
+  let lastEnhanceArgs;
+  const probeContextIds = [];
   const evaluatedExpressions = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async url => {
@@ -1090,6 +1505,14 @@ test('startNativeIntegration gates office.ensureLoaded & OFFICE_PREVIEW_RPC_METH
       home: root,
       settings,
       wsl: false,
+      localHtmlPreview: createLocalHtmlPreviewStore(),
+      getSidecarOrigin: () => 'http://127.0.0.1:51999',
+      promptEnhancer: {
+        async enhance(args) {
+          lastEnhanceArgs = args;
+          return { ok: true, enhanced: 'Enhanced prompt' };
+        }
+      },
       onStatus() {},
       discover: async () => [],
       connect: async () => ({
@@ -1102,7 +1525,8 @@ test('startNativeIntegration gates office.ensureLoaded & OFFICE_PREVIEW_RPC_METH
             const expr = String(params?.expression || '');
             evaluatedExpressions.push(expr);
             if (expr.includes('navigator.userAgent') && expr.includes('isHub')) {
-              return { result: { value: { ua: 'Antigravity/2.36.0', isHub: true, sshKind: currentSshKind, sshHost: currentSshHost, title: currentTitle } } };
+              probeContextIds.push(params.contextId);
+              return { result: { value: { ua: 'Antigravity/2.36.0', isHub: true, sshKind: currentSshKind, sshHost: '', title: currentTitle } } };
             }
             if (expr.includes('workspaceUris')) {
               return { result: { value: { cid: 'conv-office-1', uris: [pathToFileURL(wsDir).href] } } };
@@ -1121,10 +1545,11 @@ test('startNativeIntegration gates office.ensureLoaded & OFFICE_PREVIEW_RPC_METH
     });
 
     await stopHost.ready;
-    await receiveEvent({
+    const createContext = () => receiveEvent({
       method: 'Runtime.executionContextCreated',
-      params: { context: { id: 1, origin, auxData: { isDefault: true, frameId: 'main-frame' } } }
+      params: { context: { id: contextId, origin, auxData: { isDefault: true, frameId: 'main-frame' } } }
     });
+    await createContext();
 
     const callRpc = async (id, method, extra = {}) => {
       lastReply = undefined;
@@ -1132,7 +1557,7 @@ test('startNativeIntegration gates office.ensureLoaded & OFFICE_PREVIEW_RPC_METH
         method: 'Runtime.bindingCalled',
         params: {
           name: '__agyPowertoolsHost',
-          executionContextId: 1,
+          executionContextId: contextId,
           payload: JSON.stringify({ id, method, ...extra })
         }
       });
@@ -1169,6 +1594,31 @@ test('startNativeIntegration gates office.ensureLoaded & OFFICE_PREVIEW_RPC_METH
       workspaceUris: [pathToFileURL(outsideDir).href]
     });
     assert.ok(spoofedOutside?.error, 'caller-supplied workspace roots must be ignored');
+    assert.ok((await stopHost.getAllowedWorkspaceRoots()).length >= 1);
+
+    const provider = await callRpc(9, 'beta.providerSave', {
+      provider: { name: 'Test', protocol: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'test-key', models: ['test-model'] }
+    });
+    assert.equal(provider.ok, true);
+    settings.set({
+      localHtmlPreview: true,
+      betaPromptEnhance: true,
+      betaPromptEnhanceContext: true,
+      betaAiEnhanceModel: `${provider.provider.id}::test-model`
+    });
+    const workspaceUri = pathToFileURL(wsDir).href;
+    const enhancePayload = { draft: 'Review this workspace', workspaceUri, workspacePath: wsDir };
+    const htmlPayload = { filePath: htmlFile };
+    const assertLocalEnhance = (reply) => {
+      assert.equal(reply.ok, true);
+      assert.equal(lastEnhanceArgs?.includeWorkspaceContext, true);
+      assert.equal(lastEnhanceArgs?.workspaceUri, workspaceUri);
+      assert.equal(lastEnhanceArgs?.workspacePath, wsDir);
+      assert.equal(lastEnhanceArgs?.isRemoteSsh, false);
+      assert.equal(lastEnhanceArgs?.remoteUnknown, false);
+    };
+    assert.equal((await callRpc(10, 'htmlPreview.register', htmlPayload)).fileName, 'index.html');
+    assertLocalEnhance(await callRpc(11, 'beta.enhancePrompt', enhancePayload));
 
     // 3. Remote SSH window title fail-closed on both ensureLoaded and RPCs
     currentTitle = 'Project [SSH: prod-box]';
@@ -1179,6 +1629,39 @@ test('startNativeIntegration gates office.ensureLoaded & OFFICE_PREVIEW_RPC_METH
 
     const sshParse = await callRpc(8, 'office.parseExcel', { uri: pathToFileURL(insideCsv).href });
     assert.match(String(sshParse?.error || ''), /SSH/);
+    assert.deepEqual(await stopHost.getAllowedWorkspaceRoots(), []);
+
+    currentTitle = 'Project - Antigravity';
+    await stopHost.check();
+    let reloadRpcId = 12;
+    const callAfterReload = async (method, payload) => {
+      await receiveEvent({ method: 'Runtime.executionContextsCleared' });
+      contextId += 1;
+      await createContext();
+      const probeCount = probeContextIds.length;
+      const reply = await callRpc(reloadRpcId++, method, payload);
+      assert.deepEqual(probeContextIds.slice(probeCount), [contextId], method);
+      return reply;
+    };
+
+    currentSshKind = ' LoCaL ';
+    assert.deepEqual(await callAfterReload('office.ensureLoaded'), { ok: true });
+    const reloadedParse = await callAfterReload('office.parseExcel', { uri: pathToFileURL(insideCsv).href });
+    assert.equal(reloadedParse.rows[1].cells[0].v, 'Book');
+    assert.equal((await callAfterReload('htmlPreview.register', htmlPayload)).fileName, 'index.html');
+    assertLocalEnhance(await callAfterReload('beta.enhancePrompt', enhancePayload));
+
+    currentSshKind = 'ssh';
+    const unresolved = await callAfterReload('office.ensureLoaded');
+    assert.equal(unresolved.ok, false);
+    assert.match(unresolved.error, /SSH/i);
+    assert.match((await callAfterReload('office.parseExcel', { uri: pathToFileURL(insideCsv).href })).error, /SSH/);
+    assert.equal((await callAfterReload('htmlPreview.register', htmlPayload)).errorCode, 'HTML_PREVIEW_LOCAL_ONLY');
+    lastEnhanceArgs = undefined;
+    assert.equal((await callAfterReload('beta.enhancePrompt', enhancePayload)).ok, true);
+    assert.equal(lastEnhanceArgs?.remoteUnknown, true);
+    assert.equal(lastEnhanceArgs?.workspaceUri, '');
+    assert.equal(lastEnhanceArgs?.workspacePath, '');
     assert.deepEqual(await stopHost.getAllowedWorkspaceRoots(), []);
   } finally {
     await stopHost?.();

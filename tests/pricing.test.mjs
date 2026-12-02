@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createExchangeRateStore, CURRENCIES, CURRENCY_META, DEFAULT_CNY_RATE, DEFAULT_FX_RATES, formatCurrency, FX_CURRENCIES, isValidFxRate, parseExchangeRate, parseExchangeRates } from '../lib/pricing.mjs';
+import {
+  createExchangeRateStore, createPricingStore, CURRENCIES, CURRENCY_META, DEFAULT_CNY_RATE, DEFAULT_FX_RATES,
+  estimateCost, formatCurrency, FX_CURRENCIES, isValidFxRate, parseExchangeRate,
+  parseExchangeRates, parseOfficialPricing
+} from '../lib/pricing.mjs';
 import { nativeSource, startNativeIntegration } from '../lib/native-host.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
 
@@ -88,6 +93,85 @@ test('parseExchangeRate and parseExchangeRates validate primary and secondary FX
   ]) {
     assert.equal(parseExchangeRate(invalid), null);
     assert.equal(parseExchangeRates(invalid), null);
+  }
+});
+
+test('pricing and FX reuse file reads and invalidate on stamp changes, deletion, and refresh', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-price-read-cache-'));
+  const pricingPath = join(dir, 'pricing.json');
+  const fxPath = join(dir, 'fx-rate.json');
+  const readCounts = new Map([[pricingPath, 0], [fxPath, 0]]);
+  const fixedStamps = new Map();
+  const read = fs.readFileSync;
+  const stat = fs.statSync;
+  const readMock = t.mock.method(fs, 'readFileSync', (path, ...options) => {
+    if (readCounts.has(path)) readCounts.set(path, readCounts.get(path) + 1);
+    return read(path, ...options);
+  });
+  const statMock = t.mock.method(fs, 'statSync', (path, ...options) => fixedStamps.get(path) ?? stat(path, ...options));
+  syncBuiltinESMExports();
+  try {
+    const markdown = [
+      '## Gemini 4 Neon {% id="gemini-4-neon" %}', '{% tab title="Standard" %}',
+      '* Input price', '$9', '---', '* Output price', '$20', '---',
+      '* Context caching price', '$0.5', '{% /tab %}'
+    ].join('\n');
+    const pricing = createPricingStore(dir, { fetcher: async () => ({ ok: true, text: async () => markdown }) });
+    const fx = createExchangeRateStore(dir, {
+      fetcher: async () => ({ ok: true, json: async () => ({ result: 'success', rates: { CNY: 7.3 } }) })
+    });
+    assert.equal(pricing.get().status, 'snapshot');
+    assert.equal(fx.get().rate, DEFAULT_CNY_RATE);
+
+    const noon = new Date('2026-01-01T12:00:00Z');
+    const later = new Date('2026-01-01T12:01:00Z');
+    const writePrice = (input, mtime) => {
+      writeFileSync(pricingPath, JSON.stringify({ rates: [{ model: 'gemini-4-neon', input }] }));
+      utimesSync(pricingPath, mtime, mtime);
+    };
+    const writeFx = (json, mtime) => {
+      writeFileSync(fxPath, json);
+      utimesSync(fxPath, mtime, mtime);
+    };
+    const neonInput = () => pricing.get().rates.find(r => r.model === 'gemini-4-neon').input;
+    writePrice(5, noon);
+    writeFx('{"rate":7.1}', noon);
+    for (let i = 0; i < 3; i++) {
+      assert.equal(neonInput(), 5);
+      assert.equal(fx.get().rate, 7.1);
+      assert.equal(fx.getRates().CNY, 7.1);
+    }
+    assert.deepEqual([...readCounts.values()], [1, 1]);
+
+    writePrice(6, later);
+    writeFx('{"rate":7.21}', noon);
+    assert.equal(neonInput(), 6);
+    assert.equal(fx.get().rate, 7.21);
+    assert.deepEqual([...readCounts.values()], [2, 2]);
+
+    rmSync(pricingPath);
+    rmSync(fxPath);
+    assert.equal(pricing.get().status, 'snapshot');
+    assert.equal(fx.get().rate, DEFAULT_CNY_RATE);
+    writePrice(7, later);
+    writeFx('{"rate":7.22}', noon);
+    assert.equal(neonInput(), 7);
+    assert.equal(fx.get().rate, 7.22);
+    assert.deepEqual([...readCounts.values()], [3, 3]);
+
+    // Internal writes must invalidate even when the filesystem reports the same stamp.
+    fixedStamps.set(pricingPath, stat(pricingPath));
+    fixedStamps.set(fxPath, stat(fxPath));
+    await pricing.refresh();
+    assert.equal((await fx.refresh({ force: true })).rate, 7.3);
+    assert.equal(neonInput(), 9);
+    assert.equal(fx.getRates().CNY, 7.3);
+    assert.deepEqual([...readCounts.values()], [4, 4]);
+  } finally {
+    readMock.mock.restore();
+    statMock.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -298,7 +382,7 @@ test('nativeSource injects __agyFxRate and startNativeIntegration refreshes and 
             if (method === 'Runtime.evaluate') {
               const expr = String(params.expression || '');
               evaluatedExprs.push(expr);
-              if (expr.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.35.2', sshKind: '', sshHost: '', title: target.title } } };
+              if (expr.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.35.2', isHub: true, sshKind: '', sshHost: '', title: target.title } } };
               if (expr.includes('globalThis.__agyPowertoolsReceive')) {
                 const match = expr.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
                 if (match) replies.push({ id: Number(match[1]), payload: JSON.parse(match[2]) });
@@ -349,4 +433,33 @@ test('nativeSource injects __agyFxRate and startNativeIntegration refreshes and 
     globalThis.fetch = originalFetch;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('estimateCost prefers longest model prefix, guards non-finite tokens, and parseOfficialPricing ignores invalid future dates', () => {
+  const rates = [
+    { model: 'gemini-2.5-flash', input: 0.3, cache: 0.03, output: 2.5 },
+    { model: 'gemini-2.5-flash-lite', input: 0.1, cache: 0.01, output: 0.4 }
+  ];
+  const liteCost = estimateCost(
+    { model: 'gemini-2.5-flash-lite-preview-06-17', inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 1_000_000 },
+    rates
+  );
+  assert.ok(Math.abs(liteCost - 0.5) < 1e-10, `expected flash-lite rate (0.5), got ${liteCost}`);
+
+  const safeCost = estimateCost(
+    { model: 'gemini-2.5-flash', inputTokens: Number.NaN, cacheReadTokens: undefined, outputTokens: 1_000_000 },
+    rates
+  );
+  assert.equal(safeCost, 2.5);
+
+  const md = [
+    '## Gemini Test',
+    'id="gemini-2.5-flash"',
+    'tab title="Standard"',
+    '* Input price\n$0.30 / $0.50 starting Notamonth 99, 2026\n---',
+    '* Output price\n$2.50 / $3.00\n---',
+    '* Context caching price\n$0.03 / $0.05\n---',
+    '{% /tab %}'
+  ].join('\n');
+  assert.doesNotThrow(() => parseOfficialPricing(md));
 });

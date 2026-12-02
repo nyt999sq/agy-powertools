@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -36,7 +36,7 @@ function createMockCdpClient({ origin, sshKind = '', sshHost = '', title = 'Anti
           return {
             result: {
               value: {
-                ua: 'Mozilla/5.0 Antigravity/2.34.0',
+                ua: 'Mozilla/5.0 Antigravity/2.34.0', isHub: true,
                 sshKind,
                 sshHost,
                 title: sshHost ? `Proj - Antigravity (SSH: ${sshHost})` : title
@@ -77,6 +77,64 @@ function createMockCdpClient({ origin, sshKind = '', sshHost = '', title = 'Anti
     }
   };
 }
+
+test('local subagent polling caches a full batch by file stamp and sessions.search returns resolved results', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-host-search-stats-'));
+  const previousAppDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
+  let stop;
+  t.after(() => {
+    stop?.();
+    if (previousAppDataDir === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = previousAppDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const conversationIds = Array.from({ length: 64 }, (_, i) => `sub-${i}`);
+  const transcripts = new Map();
+  for (const id of conversationIds) {
+    const logs = join(dir, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    const transcript = join(logs, 'transcript.jsonl');
+    transcripts.set(id, transcript);
+    writeFileSync(transcript, JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'say "hello"' }) + '\n');
+  }
+  mkdirSync(join(dir, 'conversations'));
+  const portFile = join(dir, 'port');
+  writeFileSync(portFile, '12391\n');
+  const origin = 'https://127.0.0.1:5031';
+  t.mock.method(globalThis, 'fetch', async () => ({ json: async () => [
+    { id: 'local-1', type: 'page', title: 'Antigravity', url: origin, webSocketDebuggerUrl: 'ws://127.0.0.1:12391/devtools/page/local' }
+  ] }));
+  const mock = createMockCdpClient({ origin });
+  const parseSessionData = t.mock.fn(id => ({
+    conversationId: id,
+    telemetry: { stepCount: readFileSync(transcripts.get(id), 'utf8').trim().split('\n').length }
+  }));
+  stop = startNativeIntegration({
+    portFile, dataDir: dir, onStatus() {}, parseSessionData,
+    discover: async () => ['sampleNativeName'], connect: async () => mock.client
+  });
+  await stop.ready;
+  await mock.attachContext();
+
+  const request = { method: 'subagents.stats', conversationIds };
+  const initial = await mock.rpc(1, request);
+  assert.equal(Object.keys(initial.items).length, 64);
+  assert.equal(parseSessionData.mock.callCount(), 64);
+  assert.deepEqual(await mock.rpc(2, request), initial);
+  assert.equal(parseSessionData.mock.callCount(), 64);
+
+  appendFileSync(transcripts.get('sub-0'), '{"step_index":1,"type":"PLANNER_RESPONSE","content":"hello again"}\n');
+  writeFileSync(join(dir, 'conversations', 'sub-1.db-wal'), 'WAL stamp');
+  const updated = await mock.rpc(3, request);
+  assert.equal(updated.items['sub-0'].telemetry.stepCount, 2);
+  assert.deepEqual(parseSessionData.mock.calls.slice(64).map(call => call.arguments[0]), ['sub-0', 'sub-1']);
+
+  const search = await mock.rpc(4, { method: 'sessions.search', query: '"hello"', conversationIds: ['sub-0'] });
+  assert.equal(search.scannedConversations, 1);
+  assert.equal(search.results[0].conversationId, 'sub-0');
+  assert.equal(search.results[0].turnNumber, 1);
+});
 
 test('nativeSource parses cleanly with vm.Script, exports project dashboard helpers, and inlines auto-allow helpers', () => {
   const origin = 'https://127.0.0.1:5000';

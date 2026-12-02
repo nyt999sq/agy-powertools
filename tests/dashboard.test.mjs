@@ -1,6 +1,75 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { annotateCacheAnomalies, dateRange, distributionModels, distributionProjects, isBufferedTailFlush, modelIdentity, projectIdentity, resolveRequestSpeed, resolveWeeklyQuotaWindow, robustPeakTps, summarizeProjects, summarizeRequests, subscriptionIdentity, timestampToMs } from '../lib/dashboard.mjs';
+import { annotateCacheAnomalies, dateRange, distributionModels, distributionProjects, isBufferedTailFlush, modelIdentity, projectIdentity, resolveRequestSpeed, resolveWeeklyQuotaWindow, robustPeakTps, summarizeDevices, summarizeProjects, summarizeRequests, subscriptionIdentity, timestampToMs } from '../lib/dashboard.mjs';
+
+test('weekly quota bounds stale resets and includes expired pool starts in mixed ranges', () => {
+  const day = 86_400_000;
+  const now = 30 * day;
+  const bucket = (name, resetTimeMs) => ({ buckets: [{ bucketId: `${name}-weekly`, resetTimeMs, remainingFraction: resetTimeMs == null ? 1 : 0.5 }] });
+  const rangeFor = (...groups) => resolveWeeklyQuotaWindow({ now, account: { groups }, fetchedAtMs: now - 1000 });
+  const gemini = timestampMs => ({ model: 'Gemini 4 Neon', timestampMs, status: 'success' });
+  const claude = timestampMs => ({ model: 'Claude Sonnet', timestampMs, status: 'success' });
+
+  const recent = rangeFor(bucket('gemini', now - 5 * day), bucket('claude', now - 2 * day));
+  assert.equal(recent.status, 'expired');
+  assert.equal(recent.start, now - 5 * day);
+  assert.equal(recent.end, now);
+  assert.equal(recent.match(gemini(recent.start - 1)), false);
+  assert.equal(recent.match(gemini(recent.start)), true);
+  assert.equal(recent.match(claude(recent.start)), false);
+  assert.equal(rangeFor(bucket('gemini', now)).status, 'expired');
+
+  const stale = rangeFor(bucket('gemini', now - 7 * day), bucket('claude', now - 20 * day));
+  assert.equal(stale.status, 'fallback');
+  assert.equal(stale.start, now - 7 * day);
+  assert.equal(stale.match(claude(stale.start - 1)), false);
+  assert.equal(stale.match(claude(stale.start)), true);
+
+  const unstarted = rangeFor(bucket('gemini', now - 5 * day), bucket('claude', null));
+  assert.equal(unstarted.status, 'expired');
+  assert.equal(unstarted.start, now - 5 * day);
+  assert.equal(unstarted.match(claude(now - day)), false);
+  assert.equal(unstarted.match(claude(now - 500)), true);
+
+  const mixed = rangeFor(bucket('gemini', now + 5 * day), bucket('claude', now - 5 * day));
+  assert.equal(mixed.status, 'active');
+  assert.equal(mixed.start, now - 5 * day);
+  assert.equal(mixed.resetTimeMs, now + 5 * day);
+  const summary = summarizeRequests([claude(now - 4 * day), claude(now - 3 * day), gemini(now - day)], mixed);
+  assert.equal(summary.requests.length, 3);
+  assert.equal(summary.points[0].requests, 0);
+  assert.equal(summary.models.find(m => m.id === 'claude-sonnet').healthBuckets[6].good, 1);
+
+  const mixedStale = rangeFor(bucket('gemini', now + 5 * day), bucket('claude', now - 20 * day));
+  assert.equal(mixedStale.start, now - 7 * day);
+  assert.equal(mixedStale.match(claude(mixedStale.start - 1)), false);
+  assert.equal(mixedStale.match(claude(mixedStale.start)), true);
+});
+
+test('request counts separate recorded and retry errors, and average speeds prefer stream timing', () => {
+  const request = (timestampMs, fields) => ({ timestampMs, model: 'Gemini', deviceId: 'local', status: 'success', ...fields });
+  const stream = { outputTokens: 100, tpsMode: 'stream', tpsDurationMs: 1000 };
+  const whole = { outputTokens: 10, tpsMode: 'whole', tpsDurationMs: 5000 };
+  const rows = [
+    request(1, { ...stream, retryErrors: ['429', '503'], retries: 4 }),
+    request(2, { ...stream, tpsDurationMs: 3000 }),
+    request(3, whole),
+    request(4, { status: 'recorded', retries: 1 }),
+    request(5, { status: 'error', error: 'final', retryErrors: ['429', 'final', ' '] }),
+    request(10, { ...whole, model: 'Claude', deviceId: 'peer' }),
+    request(20, { status: 'recorded' })
+  ];
+  const result = summarizeRequests(rows, { start: 0, end: 320 });
+  assert.equal(result.requests.length, 7);
+  assert.deepEqual([result.success, result.errors, result.recorded, result.retryErrorCount], [4, 1, 2, 4]);
+  const gemini = result.models.find(m => m.id === 'gemini');
+  assert.deepEqual([gemini.success, gemini.errors, gemini.recorded, gemini.retryErrorCount], [3, 1, 2, 4]);
+  assert.deepEqual(gemini.healthBuckets[0], { good: 3, errors: 1, recorded: 1, retryErrorCount: 4 });
+  assert.deepEqual(gemini.healthBuckets[2], { good: 0, errors: 0, recorded: 1, retryErrorCount: 0 });
+  assert.equal(gemini.avgTps, 50);
+  assert.equal(result.models.find(m => m.id === 'claude').avgTps, 2);
+  assert.deepEqual(summarizeDevices(rows).map(d => [d.id, d.avgTps]), [['local', 50], ['peer', 2]]);
+});
 test('calendar ranges use local midnight and a Monday week boundary',()=>{
  const now=+new Date(2026,10,13,12,30),midnight=+new Date(2026,10,13);
  assert.deepEqual(dateRange('today',now),{start:midnight,end:now});
@@ -309,6 +378,35 @@ test('weeklyQuota resolves exact native reset windows, per-pool cycle boundaries
   assert.equal(placeholderUnstarted.resetTimeMs, null);
 });
 
+test('weekly quota can apply the active account window to requests from every account', () => {
+  const day = 86_400_000;
+  const now = 10 * day;
+  const alice = 'alice@example.com';
+  const bob = 'bob@example.com';
+  const groups = resetTimeMs => [{ buckets: [{ bucketId: 'gemini-weekly', remainingFraction: 0.5, resetTimeMs }] }];
+  const options = {
+    account: { groups: groups(15 * day) },
+    activeEmail: alice,
+    email: alice,
+    accounts: { accounts: [{ email: bob, groups: groups(12 * day) }] }
+  };
+  const requests = [
+    { id: 'alice-current', model: 'Gemini Carbon', accountEmail: alice, timestampMs: 8 * day },
+    { id: 'bob-current', model: 'Gemini Carbon', accountEmail: bob, timestampMs: 9 * day },
+    { id: 'bob-earlier', model: 'Gemini Carbon', accountEmail: bob, timestampMs: 7 * day }
+  ];
+  const all = dateRange('weeklyQuota', now, { ...options, filterByEmail: false });
+  assert.equal(all.start, 8 * day);
+  assert.equal(all.resetTimeMs, 15 * day);
+  assert.deepEqual(summarizeRequests(requests, all).requests.map(r => r.id), ['alice-current', 'bob-current']);
+
+  const onlyAlice = resolveWeeklyQuotaWindow({ ...options, now });
+  assert.deepEqual(summarizeRequests(requests, onlyAlice).requests.map(r => r.id), ['alice-current']);
+  const onlyBob = resolveWeeklyQuotaWindow({ ...options, now, email: bob });
+  assert.equal(onlyBob.start, 5 * day);
+  assert.deepEqual(summarizeRequests(requests, onlyBob).requests.map(r => r.id), ['bob-current', 'bob-earlier']);
+});
+
 test('weekly quota totals use separate Gemini, third-party and Argon billing boundaries', () => {
   const day = 86400000, now = 10 * day;
   const quotaSamples = ['gemini-weekly', '3p-weekly', 'argon-weekly'].map((bucketId, i) => ({ bucketId, resetTimeMs: now + (3 + i) * day }));
@@ -432,10 +530,12 @@ test('robustPeakTps filters short-stream inflation and isolated buffered spikes 
   ], { start: 0, end: 10000 });
   const neon = summary.models.find(m => m.id === 'gemini-4-neon');
   assert.equal(neon.peakTps, 165);
-  // Stale buffered-tail row contributes its full 18492ms duration rather than 865ms to avgTps
-  const expectedOut = neonRows.reduce((s, r) => s + r.outputTokens, 0) + 1707;
-  const expectedDur = neonRows.reduce((s, r) => s + r.tpsDurationMs, 0) + 18492;
+  // The stale buffered tail counts as whole-request timing and is excluded when genuine streams exist.
+  const expectedOut = neonRows.reduce((s, r) => s + r.outputTokens, 0);
+  const expectedDur = neonRows.reduce((s, r) => s + r.tpsDurationMs, 0);
   assert.ok(Math.abs(neon.avgTps - expectedOut * 1000 / expectedDur) < 1e-9);
+  const fallback = summarizeRequests([staleTail], { start: 0, end: 10000 });
+  assert.equal(fallback.models[0].avgTps, 1707 * 1000 / 18492);
 });
 
 test('projectIdentity normalizes POSIX, Windows, name-only, and unassigned project metadata', () => {
@@ -577,4 +677,72 @@ test('distributionProjects slices top-N by metric, collapses overflow under __ot
   assert.equal(byRequests[0].value, 3);
   assert.equal(byRequests[2].id, '__other__');
   assert.equal(byRequests[2].value, 5);
+});
+
+test('summarizeRequests computes buffered-tail-aware per-model avgTtftMs while ignoring auxiliary and non-positive samples', () => {
+  const base = Date.UTC(2026, 10, 15, 12, 0, 0);
+  const requests = [
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 1000, inputTokens: 100, outputTokens: 200, ttftMs: 1200, streamingMs: 1000, durationMs: 2200, status: 'success' },
+    { model: 'Gemini 4 Hydrogen (Medium)', timestampMs: base + 2000, inputTokens: 100, outputTokens: 200, ttftMs: 2800, streamingMs: 1000, durationMs: 3800, status: 'success' },
+    // Buffered tail flushes should be excluded when genuine streamed samples exist for the model
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 2200, inputTokens: 100, outputTokens: 1000, ttftMs: 18000, streamingMs: 100, durationMs: 18100, tpsMode: 'whole', status: 'success' },
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 2400, inputTokens: 100, outputTokens: 800, ttftMs: 24000, streamingMs: 200, durationMs: 24200, tpsMode: 'stream', status: 'success' },
+    // Invalid / non-positive / auxiliary samples should be excluded
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 3000, inputTokens: 100, outputTokens: 0, ttftMs: null, status: 'error' },
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 3500, inputTokens: 100, outputTokens: 100, ttftMs: 0, streamingMs: 1000, durationMs: 1000, status: 'success' },
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 4000, inputTokens: 100, outputTokens: 0, ttftMs: -50, status: 'error' },
+    { model: 'Gemini 4 Hydrogen (High)', timestampMs: base + 4200, inputTokens: 100, outputTokens: 0, ttftMs: Number.NaN, status: 'error' },
+    { model: 'Gemini 4 Hydrogen (High)', kind: 'compaction', role: 'compaction', timestampMs: base + 5000, inputTokens: 5000, outputTokens: 500, ttftMs: 90000, durationMs: 95000, status: 'success' },
+    { model: 'Gemini 4 Hydrogen (High)', kind: 'checkpoint', role: 'checkpoint', timestampMs: base + 5200, inputTokens: 2000, outputTokens: 200, ttftMs: 45000, durationMs: 46000, status: 'success' },
+    // All-buffered model should fall back to its buffered samples rather than returning null
+    { model: 'Gemini 4 Carbon (High)', timestampMs: base + 5500, inputTokens: 200, outputTokens: 900, ttftMs: 14000, streamingMs: 100, durationMs: 14100, tpsMode: 'whole', status: 'success' },
+    { model: 'Gemini 4 Carbon (Medium)', timestampMs: base + 5700, inputTokens: 200, outputTokens: 1200, ttftMs: 16000, streamingMs: 150, durationMs: 16150, status: 'success' },
+    // Model with no valid positive TTFT samples stays null
+    { model: 'Gemini 4 Neon (High)', timestampMs: base + 6000, inputTokens: 100, outputTokens: 100, ttftMs: null, streamingMs: 1000, durationMs: 1000, status: 'success' },
+    { model: 'Gemini 4 Neon (High)', timestampMs: base + 6200, inputTokens: 100, outputTokens: 100, ttftMs: 0, streamingMs: 1000, durationMs: 1000, status: 'success' }
+  ];
+  const summary = summarizeRequests(requests.reverse(), { start: base, end: base + 10000 }, [{ modelId: 'gemini-4-argon', label: 'Gemini 4 Argon' }]);
+  const hydrogen = summary.models.find(m => m.id === 'gemini-4-hydrogen');
+  const carbon = summary.models.find(m => m.id === 'gemini-4-carbon');
+  const neon = summary.models.find(m => m.id === 'gemini-4-neon');
+  const argon = summary.models.find(m => m.id === 'gemini-4-argon');
+  assert.equal(hydrogen.avgTtftMs, 2000);
+  assert.equal(carbon.avgTtftMs, 15000);
+  assert.equal(neon.avgTtftMs, null);
+  assert.equal(argon.avgTtftMs, null);
+  const stats = ({ avgTtftMs, p50TtftMs, p90TtftMs, lastTtftMs, bufferedTtftCount }) =>
+    [avgTtftMs, p50TtftMs, p90TtftMs, lastTtftMs, bufferedTtftCount];
+  assert.deepEqual(stats(summary), [2000, 2000, 2640, 2800, 4]);
+  assert.deepEqual(stats(hydrogen), [2000, 2000, 2640, 2800, 2]);
+  assert.deepEqual(stats(carbon), [15000, 15000, 15800, 16000, 2]);
+  assert.deepEqual(stats(neon), [null, null, null, null, 0]);
+  assert.deepEqual(stats(argon), [null, null, null, null, 0]);
+});
+
+test('cache anomalies compare requests within the same reasoning tier', () => {
+  const base = { conversationId: 'tier', status: 'success' };
+  const row = (id, tier, timestampMs, cacheReadTokens) => ({
+    ...base, id, model: `Gemini 4 Carbon (${tier})`, timestampMs, inputTokens: 22000 - cacheReadTokens, cacheReadTokens
+  });
+  const anomalies = annotateCacheAnomalies([
+    row('medium-warm', 'Medium', 1000, 20000),
+    row('high-cold', 'High', 2000, 0),
+    row('high-warm', 'High', 3000, 21000),
+    row('high-cleared', 'High', 4000, 0)
+  ]);
+  assert.equal(anomalies.has('high-cold'), false);
+  assert.equal(anomalies.get('high-cleared')?.kind, 'cleared');
+});
+
+test('resolveRequestSpeed returns null tps for zero-output timed requests instead of 0 tok/s', () => {
+  const zero = resolveRequestSpeed({ outputTokens: 0, ttftMs: 1200, streamingMs: 300 });
+  assert.equal(zero.tps, null);
+  assert.equal(zero.wholeTps, null);
+  assert.equal(zero.tpsMode, null);
+  assert.equal(zero.durationMs, 1500);
+
+  const positive = resolveRequestSpeed({ outputTokens: 100, ttftMs: 500, streamingMs: 2000 });
+  assert.equal(positive.tps, 50);
+  assert.equal(positive.wholeTps, 40);
+  assert.equal(positive.tpsMode, 'stream');
 });

@@ -113,7 +113,7 @@ export const TOOLS = [
   },
   {
     name: 'external_worker_run',
-    description: 'Delegate a local-codebase task to a Direct-API or Native OpenAI Codex external subagent (子智能体 (Powertools)). Always pass the absolute project cwd on launch or follow-up. For parallel workers, launch each with waitMs: 0 (or async: true) so workers start even when Antigravity dispatches MCP calls serially. After launching them all, pass each returned sessionId with waitOnly: true to await its result, or add waitMs: 0 for a status check. Ordinary calls default to a 120s wait (max 150s). Background workers have a 30-minute default execution timeout (max 60 min) and a 5-minute inactivity watchdog. Pass sessionId with a new prompt after completion to continue the session with full history. Permissions respect the user configured ceiling.',
+    description: 'Delegate a local-codebase task to a Direct-API or Native OpenAI Codex external subagent (子智能体 (Powertools)). Always pass the absolute project cwd on launch or follow-up. For parallel workers, launch each with waitMs: 0 (or async: true) so workers start even when Antigravity dispatches MCP calls serially. After launching them all, pass each returned sessionId with waitOnly: true to await its result, or add waitMs: 0 for a status check. Ordinary calls default to a 120s wait (max 150s). Background workers have a 30-minute default execution timeout (max 60 min). Codex checks stdout, stderr, and rollout-file activity with a 15-minute inactivity watchdog by default. Use idleTimeoutMs to override it. Pass sessionId with a new prompt after completion to continue the session with full history. Permissions respect the user configured ceiling.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -153,6 +153,11 @@ export const TOOLS = [
         timeoutMs: {
           type: 'integer',
           description: 'Optional total background worker execution timeout in milliseconds (default 1800000 = 30 min, clamped up to 3600000 = 60 min). Decoupled from per-call waitMs.'
+        },
+        idleTimeoutMs: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional Codex inactivity timeout in milliseconds (default 900000 = 15 min). Positive overrides are clamped to 30000 ms and the total timeout.'
         },
         waitMs: {
           type: 'integer',
@@ -644,6 +649,7 @@ export function createExternalAgentMcpServer({
       reasoningEffort: args.reasoningEffort,
       maxSteps: args.maxSteps,
       timeoutMs: workerTimeoutMs,
+      ...(args.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: args.idleTimeoutMs }),
       onProgress: forwardProgress
     };
 
@@ -860,13 +866,7 @@ export function createExternalAgentMcpServer({
     if (!activeJobs.length) return;
 
     if (graceMs > 0) {
-      await Promise.race([
-        Promise.allSettled(activeJobs.map(j => j.promise)),
-        new Promise(resolvePromise => {
-          const t = setTimeout(resolvePromise, graceMs);
-          if (typeof t.unref === 'function') t.unref();
-        })
-      ]);
+      await settleWithin(Promise.allSettled(activeJobs.map(j => j.promise)), graceMs);
     }
 
     const remaining = activeJobs.filter(j => !j.done);
@@ -876,13 +876,7 @@ export function createExternalAgentMcpServer({
       for (const job of remaining) {
         try { service.abortWorker({ sessionId: job.sessionId }); } catch {}
       }
-      await Promise.race([
-        Promise.allSettled(remaining.map(j => j.promise)),
-        new Promise(resolvePromise => {
-          const t = setTimeout(resolvePromise, settleTimeoutMs);
-          if (typeof t.unref === 'function') t.unref();
-        })
-      ]);
+      await settleWithin(Promise.allSettled(remaining.map(j => j.promise)), settleTimeoutMs);
     }
   }
 
@@ -917,15 +911,27 @@ function isMainModule() {
   }
 }
 
+async function settleWithin(promise, timeoutMs) {
+  let timer;
+  try {
+    await Promise.race([promise, new Promise(resolvePromise => {
+      timer = setTimeout(resolvePromise, timeoutMs);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function startStdioServer() {
   const server = createExternalAgentMcpServer({
     dataDir: resolveDataDir()
   });
 
   const inFlightDispatches = new Set();
-  let shuttingDown = false;
+  let shutdownTask;
 
   const trackDispatch = parsed => {
+    if (shutdownTask) return;
     const task = server.dispatchMessage(parsed).catch(err => {
       if (parsed && Object.hasOwn(parsed, 'id')) {
         try {
@@ -942,13 +948,15 @@ function startStdioServer() {
     return task;
   };
 
-  const finishStdioShutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    try {
-      await Promise.allSettled([...inFlightDispatches]);
-      await server.shutdown({ abortActive: true });
-    } catch {}
+  const finishStdioShutdown = () => {
+    shutdownTask ??= (async () => {
+      try {
+        await server.shutdown({ abortActive: true, graceMs: 0, settleTimeoutMs: 3000 });
+      } catch {}
+      await settleWithin(Promise.allSettled([...inFlightDispatches]), 2000);
+      await settleWithin(new Promise(resolvePromise => process.stdout.write('', resolvePromise)), 500);
+    })().finally(() => process.exit(0));
+    return shutdownTask;
   };
 
   process.stdout.on('error', () => {});
@@ -998,9 +1006,7 @@ function startStdioServer() {
     finishStdioShutdown().catch(() => {});
   });
 
-  const handleSignal = () => {
-    finishStdioShutdown().finally(() => process.exit(0));
-  };
+  const handleSignal = () => { finishStdioShutdown().catch(() => {}); };
   process.once('SIGTERM', handleSignal);
   process.once('SIGINT', handleSignal);
 }

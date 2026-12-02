@@ -215,6 +215,42 @@ Her ayar **Powertools -> Ayarlar** altında canlı olarak uygulanır ve otomatik
 <a id="surum-notlari"></a>
 ## Sürüm Notları
 
+### v2.20.0-beta.7
+
+**Beta İyileştirmeleri ve Performans Güçlendirmesi**
+- `translate` Çevirici ve akış halinde düşünme çevirisi güçlendirildi: toplu zaman aşımı geri dönüşü ve karma tam/yarım genişlikli yer tutucu geri yükleme (PR #266), başarısız yeniden deneme fırtınası koruması / kontrol çubuğu DOM kararlılığı / önbellek temizlemede LRU eşitleme (PR #267), değiştirme modunda üzerine gelindiğinde özgün metni gösterme (PR #268), gecikmeli eşzamansız atomik önbellek yazımı / akış kuyruğu `useCache: false` ve güvenli yükseltme / çok paragraflı ücretsiz toplu çeviri (PR #269, teşekkürler @GavinYeow123) ve hafif yalın dosya adı ile kod tanımlayıcı koruması (#270)
+- `beta-ai` Adım ve komut özeti çevirisi (`betaActivityTranslate`), manuel modda ve düşünme çevirisi kapalıyken bile çalışacak bağımsız bir anahtar olarak ayrıldı (#271)
+- `proxy` Keep-Alive HTTPS proxy tünel havuzlama, proxy kapsamlı TLS oturumu yeniden kullanımı ve ayrılmış bağlantı/akış zaman aşımları güçlendirildi (PR #277, teşekkürler @Hi-Jiajun)
+- `analytics` Analitik önbellekleri (`db-events-cache.json`, `usage-history-cache.json`) için Windows yeniden adlandırma denemeli ve düzenli kapanış yazımlı parçalı eşzamansız atomik yazma eklendi (PR #278, teşekkürler @Hi-Jiajun)
+
+**v2.19.8 Kararlı İyileştirmelerinin Tamamını İçerir**
+- `paste` 1-32 MiB boyutundaki büyük pano düz metinlerini otomatik temizlemeli (14 gün / 256 MiB) yerel dosya başvurusu olarak eşzamansız kaydedip ekler, 13 arayüz dilinin tamamını destekler (PR #265, teşekkürler @LeonMinGod)
+- `composer` Hız/telemetri filtreleme ve saniye altı `xxxms` TTFT, sıkıştırma öncesi eski önbellek çubukları, kapasite aşımında tam hata halkası, 1M pencerede `<0.1%`, logaritmik `SpeedIcon`, 13 dilde açıklamalı girintili düşünme tokenları ve letterbox SVG üzerine gelme koordinatları düzeltildi (PR #260, #261, #262, teşekkürler @GavinYeow123)
+- `overview` Genel Bakış grafikleri, filtreleri, >100k yığın taşması, takma ad çeviri koruması ve model/kimlik yedekleri düzeltildi; haftalık `expired` ve `unstarted` durumları ayrıldı, hedefli WAL/klasör eş manuel yenilemesi eklendi, Genel Bakış/Sağlık `recorded`/`retryErrors`/`avgTps` metrikleri hizalandı ve pencere gizliyken veya pano dışı sekmelerde 15 sn yoklama duraklatıldı (PR #273, #274, #276, #275, teşekkürler @GavinYeow123)
+- `session` `telemetry` token toplamları SQLite `requests` ile hizalandı, `errorCount` tekilleştirildi, akış dışı/kontrol noktası süreleri `modelTimeMs` içine eklendi ve fiyat/kur okumaları `mtimeMs:size` ile önbelleğe alındı (#263, teşekkürler @GavinYeow123)
+- `accounts` Otomatik geçiş aday araması öncesi/sonrası ve geri sayım yürütülmeden önce `stillDepleted()` yeniden doğrulanır, tek grupta `active` geri dönüşü sağlanır (PR #259, teşekkürler @yulong-ge)
+- `sidebar` Çok sekmeli `/btw` yan soru takibi için DOM/fiber tanıma ve paylaşılan sağlayıcı temizliği güçlendirildi (#272, teşekkürler @foreverchen9)
+
+### v2.20.0-beta.6
+
+**Beta Özel Düzeltmeleri**
+- `office` `sshKind === 'local'` bildiren yerel masaüstü pencerelerinin Office Önizleme, Yerel HTML Önizleme ve İstem Geliştirme içinde yanlışlıkla uzak SSH olarak sınıflandırılmasını düzeltir ve sayfa yenilendikten sonra ana bilgisayarı yeniden yoklar; Office dışındaki sekme tıklama ve imleç gezinmelerinde erken yüklemeyi önlerken Office Önizlemede yerel bağlantı açma, gecikmeli eşitleme ve yedek bağlamayı geri yükler (PR #251, teşekkürler @we1jia)
+- `ui` Ayarlarda İstem Geliştirici özel yönergeler metin alanının üzerindeki yaklaşık 220px dikey boşluğu düzeltir (`.pt-enhance-meta { flex: none }`) ve Codex kayıtlı çaba koruması ile yapılandırılmamış model uyarısını 3 sütunlu seçiciye uyarlar (PR #255, teşekkürler @nyt999sq)
+
+**v2.19.7 Kararlı İyileştirmelerinin Tamamını İçerir**
+- `accounts` 13 arayüz dilinin tamamında otomatik geçiş tetikleyici kota grubu filtresi (`autoSwitchQuotaGroup`: `any` / `active` / `gemini` / `claude`) ekler (#250, teşekkürler @Ceasers)
+- `quota` Kota tahmininde `segDelta` içindeki sıçrama/titreme kaynaklı çift sayımı düzeltir ve `cycleStartMs` sınır kırpmasını güçlendirir (#253, teşekkürler @fanchengliu)
+- `sidebar` Kenar Çubuğu Çalışanlar Grubunda kısıtlanmış durum denetimleri ve süre sonuyla arka plan `/btw` görevlerini kalıcı olarak izler (#252, teşekkürler @Ceasers); arka plan oturumlarının boşta veya yeni sohbetleri kilitlememesi için Beta AI tur denetimini geçerli sohbetle sınırlar (PR #257, teşekkürler @nyt999sq)
+- `ui` Giriş kutusu kota halesine tüm çevreyi saran zarif bir arka plan izi ekler ve pencere görünür ancak odaksızken çalışma ışınını yaklaşık 20fps ile sınırlar (#254, teşekkürler @axunhiro-source); Windows doğrudan kısayollarını `windowsHide: false` ile başlatır (#256, teşekkürler @sfgawrgarf)
+- `subagent` 15 sn düşürülmüş TTL ile Codex `models_cache.json` ve `[desktop]` çaba yedeklerini ekler ve Alt Ajan çalışma alanında canlı `phase` eşitlemesini sağlar (PR #255, teşekkürler @nyt999sq)
+
+### v2.20.0-beta.5
+
+**Performans ve Beta İyileştirmeleri**
+- `office` Çevrimdışı Office önizlemesindeki darboğazlar giderildi: XLSX önizleme ve araması ilk 256 sütunla sınırlandırıldı (seyrek `XFD1000` sayfalarında 82 MB JSON şişmesini önler), parçalar arasında O(N^2) disk okumasını ve yinelenen SHA-256 özet hesaplamasını ortadan kaldıran 30 sn sınırlı doğrulanmış DOCX önbelleği eklendi, XLSX ZIP girişleri tek geçişte açıldı, 380 satırlık stil sayfasının her 500 ms nabızda yeniden yazılması durduruldu ve hem yerel hem Sidecar önizlemelerine 175 ms arama gecikmesi (debounce) eklendi (#245, teşekkürler @GavinYeow123)
+- `perf` PR #239 içindeki güvenli optimizasyonlar seçilerek güçlendirildi (teşekkürler @Hi-Jiajun): bayt konumu tabanlı artımlı `transcript.jsonl` ayrıştırma (`fstatSync` eksik okuma koruması + 16 MiB önbellek sınırı) ve 64 KB başlangıç bloğu başlık taraması; `p50`/`p90`/`last` TTFT yüzdelikleri, akıl yürütme kademesine göre önbellek anomali ayrımı ve TTFT `stateValueSig` yenilemesi; düşünme çevirisinde artımlı `'append'` CDP deltaları ve 2 yollu sıralı ücretsiz çeviri; `ino`/`bigint` damgalı proxy ayarları önbelleklemesi; kapsamlı 30 dakikalık `temperature` negatif önbelleği, resmi `api.openai.com` `prompt_cache_key`, niyet tahmini için akıl yürütme `maxTokens: 1024` ve birleşik `#228` akıl yürütme çabasıyla Gemini 2.5 Flash düşünme kapatma desteği
+- `v2.19.6` sürümündeki tüm kararlı özellikleri ve düzeltmeleri içerir (`Ort. TTFT` / `Avg TTFT` sütunu PR #234, çoklu cihaz eşitlemesi ve isteğe bağlı aile grubu paylaşımlı kota havuzu #237, Windows `agy-node.cmd` ve `conhost.exe` düzeltmesi PR #240 / #238, arka uç/UI/i18n/otomatik izin/proxy düzeltmeleri PR #241/#242/#243, alt ajan MCP ve Codex watchdog güvenilirliği #244/#247, sabitlenmiş alt ajan panelinde tarayıcı örtüşmesi #248, döküm araması/VT LRU/çalışma alanı sınırları #245 ve CDP/SSH/yönlendirme/başlatıcı güvenlik sertleştirmesi #246)
+
 ### v2.20.0-beta.4
 
 **Yeni Özellikler (Beta Ön Sürümü)**

@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import fs, { appendFileSync, copyFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { parseSessionData } from '../lib/session-parser.mjs';
+import { listRecentConversations, parseSessionData } from '../lib/session-parser.mjs';
+import { readDatabase } from '../lib/database.mjs';
 import { pricedSession } from '../lib/native-host.mjs';
 
 // These fixtures only use protobuf integers and length-delimited fields.
@@ -32,6 +35,176 @@ const rates = [
 ];
 const closeTo = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-10, `${actual} != ${expected}`);
 
+test('incremental transcript reads recover split UTF-8, short reads and truncation', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-jsonl-delta-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logs = join(root, 'brain', 'delta', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const transcript = join(logs, 'transcript.jsonl');
+  const parse = () => parseSessionData('delta', { appDataDir: root, includeSessions: false });
+  const line = (step_index, content) => Buffer.from(JSON.stringify({ step_index, type: 'USER_INPUT', content }));
+  const first = Buffer.concat([line(0, '首轮提问'), Buffer.from('\n')]);
+  const second = line(1, '第二轮提问');
+  const boundary = second.indexOf('第') + 1;
+  writeFileSync(transcript, Buffer.concat([first, second.subarray(0, boundary)]));
+  assert.deepEqual(parse().turns.map(t => t.promptTitle), ['首轮提问']);
+
+  appendFileSync(transcript, second.subarray(boundary));
+  assert.deepEqual(parse().turns.map(t => t.promptTitle), ['首轮提问', '第二轮提问']);
+
+  appendFileSync(transcript, Buffer.concat([Buffer.from('\n'), line(2, '第三轮提问')]));
+  const actualRead = fs.readSync;
+  let shortReads = 0;
+  const mock = t.mock.method(fs, 'readSync', (fd, buffer, offset, length, position) => {
+    if (position === first.length && shortReads++ === 0) return 0;
+    return actualRead(fd, buffer, offset, length, position);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(parse().turns.map(t => t.promptTitle), ['首轮提问', '第二轮提问', '第三轮提问']);
+    assert.equal(shortReads, 1);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  writeFileSync(transcript, line(0, '改写后的会话'));
+  assert.deepEqual(parse().turns.map(t => t.promptTitle), ['改写后的会话']);
+});
+
+test('conversation titles scan the 64 KiB head and fall back when the first user line crosses it', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-jsonl-title-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const write = (id, records) => {
+    const logs = join(root, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'transcript.jsonl'), records.map(record => JSON.stringify(record)).join('\n'));
+  };
+  const filler = { type: 'GENERIC', content: 'x'.repeat(64 * 1024) };
+  write('head', [{ type: 'USER_INPUT', content: '<USER_REQUEST>首行标题\n正文</USER_REQUEST>' }, filler]);
+  write('crossing', [filler, { type: 'USER_INPUT', content: '后面的标题' }]);
+  const actualRead = fs.readFileSync;
+  let fullReads = 0;
+  const mock = t.mock.method(fs, 'readFileSync', (path, ...args) => {
+    if (typeof path === 'number') fullReads++;
+    return actualRead(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const titles = Object.fromEntries(listRecentConversations({ appDataDir: root }).map(s => [s.conversationId, s.title]));
+    assert.deepEqual(titles, { head: '首行标题', crossing: '后面的标题' });
+    assert.equal(fullReads, 1);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('incremental transcript cache evicts by both entry count and total file bytes', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-jsonl-budget-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const seed = (id, padding = 0) => {
+    const logs = join(root, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'transcript.jsonl'), `${' '.repeat(padding)}{"step_index":0,"type":"USER_INPUT","content":"Check cache"}\n`);
+  };
+  const actualRead = fs.readFileSync;
+  let fullReads = 0;
+  const mock = t.mock.method(fs, 'readFileSync', (path, ...args) => {
+    if (typeof path === 'number') fullReads++;
+    return actualRead(path, ...args);
+  });
+  const parse = id => assert.equal(parseSessionData(id, { appDataDir: root, includeSessions: false }).telemetry.stepCount, 1);
+  syncBuiltinESMExports();
+  try {
+    for (let i = 0; i <= 16; i++) {
+      seed(String(i));
+      parse(String(i));
+    }
+    assert.equal(fullReads, 17);
+    parse('16');
+    assert.equal(fullReads, 17);
+    parse('0');
+    assert.equal(fullReads, 18);
+
+    seed('large-first', 9 * 1024 * 1024);
+    seed('large-second', 9 * 1024 * 1024);
+    parse('large-first');
+    parse('large-first');
+    parse('large-second');
+    assert.equal(fullReads, 20);
+    parse('large-first');
+    assert.equal(fullReads, 21);
+
+    seed('oversized', 16 * 1024 * 1024);
+    parse('oversized');
+    parse('oversized');
+    assert.equal(fullReads, 23);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('session TTFT counts buffered samples and excludes them from genuine percentiles', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-session-ttft-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logs = join(root, 'brain', 'ttft', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  mkdirSync(join(root, 'conversations'));
+  writeFileSync(join(logs, 'transcript.jsonl'), '{"step_index":0,"type":"USER_INPUT","content":"Measure latency"}\n');
+  const db = new DatabaseSync(join(root, 'conversations', 'ttft.db'));
+  try {
+    db.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);');
+    const insert = db.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+    const duration = (secs, nanos = 0) => pack(uint(1, secs), uint(2, nanos));
+    const add = (idx, output, ttft, stream) => insert.run(idx, pack(field(1, pack(
+      field(4, uint(3, output)), field(11, ttft), field(12, stream), field(21, neon)
+    )), uint(2, idx)));
+    add(1, 200, duration(1), duration(2));
+    add(2, 300, duration(3), duration(4));
+    add(3, 1707, duration(18), duration(0, 800_000_000));
+    add(4, 200, duration(0), duration(3));
+  } finally {
+    db.close();
+  }
+  const { telemetry } = parseSessionData('ttft', { appDataDir: root, includeSessions: false });
+  assert.deepEqual([
+    telemetry.avgTtftMs, telemetry.p50TtftMs, telemetry.p90TtftMs, telemetry.lastTtftMs, telemetry.bufferedTtftCount
+  ], [2000, 2000, 2800, 3000, 1]);
+});
+
+test('database parse cache keeps 128 entries and evicts the least recently used DB', t => {
+  const appDataDir = mkdtempSync(join(tmpdir(), 'agy-db-lru-'));
+  t.after(() => rmSync(appDataDir, { recursive: true, force: true }));
+  const conversations = join(appDataDir, 'conversations');
+  mkdirSync(conversations);
+  const firstFile = join(conversations, '0.db');
+  const db = new DatabaseSync(firstFile);
+  try {
+    db.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);');
+  } finally {
+    db.close();
+  }
+  const first = readDatabase(appDataDir, '0');
+  assert.ok(first);
+  let second;
+  for (let i = 1; i < 128; i++) {
+    copyFileSync(firstFile, join(conversations, `${i}.db`));
+    const parsed = readDatabase(appDataDir, String(i));
+    assert.ok(parsed);
+    if (i === 1) second = parsed;
+  }
+  assert.equal(readDatabase(appDataDir, '0'), first);
+  copyFileSync(firstFile, join(conversations, '128.db'));
+  assert.ok(readDatabase(appDataDir, '128'));
+  assert.equal(readDatabase(appDataDir, '0'), first);
+  assert.notEqual(readDatabase(appDataDir, '1'), second);
+  const modified = new Date(Date.now() + 10000);
+  utimesSync(firstFile, modified, modified);
+  assert.notEqual(readDatabase(appDataDir, '0'), first);
+});
+
 function fixture(t, steps, seed, { withPayload = false } = {}) {
   const root = mkdtempSync(join(process.cwd(), '.agy-test-compact-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -40,8 +213,8 @@ function fixture(t, steps, seed, { withPayload = false } = {}) {
   mkdirSync(join(root, 'conversations'));
   const transcript = join(logs, 'transcript.jsonl');
   const parse = (count = steps.length, execution) => {
-    writeFileSync(transcript, steps.slice(0, count).map(([step_index, type, content, model]) => JSON.stringify({
-      step_index, type, content, model, created_at: new Date((epoch + step_index) * 1000).toISOString()
+    writeFileSync(transcript, steps.slice(0, count).map(([step_index, type, content, model, usage]) => JSON.stringify({
+      step_index, type, content, model, created_at: new Date((epoch + step_index) * 1000).toISOString(), ...usage
     })).join('\n'));
     return parseSessionData('compact', { appDataDir: root, includeSessions: false, execution });
   };
@@ -54,10 +227,13 @@ function fixture(t, steps, seed, { withPayload = false } = {}) {
       }
       const step = db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, 3, ?)');
       const gen = db.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
-      const contextGen = (idx, { used, refs = [], usage = [], error = '' }) => {
+      const contextGen = (idx, { used = 0, refs = [], usage = [], error = '', model = neon, ttft, stream, executionId = '' }) => {
         const context = pack(uint(1, used), uint(4, 512000));
-        const chat = pack(field(21, neon), field(9, field(10, context)), ...(usage.length ? [field(4, pack(...usage))] : []));
-        gen.run(idx, pack(field(1, chat), ...refs.map(ref => uint(2, ref)), ...(error ? [field(5, error)] : [])));
+        const chat = pack(field(21, model), field(9, field(10, context)),
+          ...(usage.length ? [field(4, pack(...usage))] : []),
+          ...(ttft == null ? [] : [field(11, uint(1, ttft))]),
+          ...(stream == null ? [] : [field(12, uint(1, stream))]));
+        gen.run(idx, pack(field(1, chat), ...refs.map(ref => uint(2, ref)), field(4, executionId), ...(error ? [field(5, error)] : [])));
       };
       const chat = (idx, model = neon, refs = [idx], modelEnum = 1532) => {
         step.run(idx, 15, pack(time(idx), end(idx + 5)));
@@ -80,6 +256,80 @@ function fixture(t, steps, seed, { withPayload = false } = {}) {
   write(seed, true);
   return Object.assign(parse, { write });
 }
+
+test('session token totals use SQLite requests, including unnamed input-only and cache-only generations', t => {
+  const steps = [
+    [0, 'USER_INPUT', 'prompt'],
+    [1, 'PLANNER_RESPONSE', 'reply', neon, { input_tokens: 2, cache_read_tokens: 1, output_tokens: 3 }]
+  ];
+  const parsed = fixture(t, steps, ({ chat, contextGen, checkpoint }) => {
+    chat(1);
+    contextGen(2, { model: '', usage: [uint(2, 50)] });
+    contextGen(3, { model: '', usage: [uint(5, 100)] });
+    checkpoint(4, { input: 50, cache: 200, output: 100 });
+  })();
+  const { totalTokens, inputTokens, cacheReadTokens, outputTokens, cacheHitPercent } = parsed.telemetry;
+  assert.equal(parsed.turns[0].inputTokens, 100);
+  assert.equal(parsed.requests.length, 4);
+  assert.equal(parsed.requests.filter(r => r.status === 'recorded' && !r.model).length, 2);
+  assert.deepEqual({ totalTokens, inputTokens, cacheReadTokens, outputTokens, cacheHitPercent }, {
+    totalTokens: 1800, inputTokens: 200, cacheReadTokens: 1200, outputTokens: 400, cacheHitPercent: 85.7
+  });
+
+  const fallback = fixture(t, steps, ({ contextGen }) => contextGen(1, { refs: [1] }))();
+  assert.equal(fallback.requests.length, 1);
+  assert.equal(fallback.telemetry.totalTokens, 6);
+  assert.equal(fallback.telemetry.inputTokens, 2);
+  assert.equal(fallback.telemetry.cacheReadTokens, 1);
+  assert.equal(fallback.telemetry.outputTokens, 3);
+  assert.equal(fallback.telemetry.cacheHitPercent, 33.3);
+});
+
+test('session error count matches all linked steps and uses conservative text matching for step-less failures', t => {
+  const parsed = fixture(t, [
+    [0, 'USER_INPUT', 'first prompt'],
+    [1, 'PLANNER_RESPONSE', 'reply'],
+    [2, 'ERROR_MESSAGE', 'first wrapped message'],
+    [3, 'ERROR_MESSAGE', 'second wrapped message'],
+    [4, 'ERROR_MESSAGE', 'Error:   QUOTA exceeded'],
+    [5, 'ERROR_MESSAGE', 'quota exceeded'],
+    [6, 'ERROR_MESSAGE', 'connection reset'],
+    [7, 'ERROR_MESSAGE', 'ambiguous'],
+    [8, 'ERROR_MESSAGE', 'transcript only'],
+    [10, 'USER_INPUT', 'second prompt'],
+    [11, 'ERROR_MESSAGE', 'connection reset'],
+    [12, 'ERROR_MESSAGE', 'ambiguous']
+  ], ({ contextGen }) => {
+    contextGen(1, { refs: [1, 2, 3], error: 'provider error', executionId: 'first' });
+    contextGen(2, { error: 'quota exceeded' });
+    contextGen(3, { error: 'connection reset', executionId: 'first' });
+    contextGen(4, { error: 'ambiguous' });
+    contextGen(5, { error: 'database only' });
+  })();
+  assert.equal(parsed.requests.find(r => r.error === 'provider error').stepIndex, 1);
+  assert.equal(parsed.requests.filter(r => r.error).length, 5);
+  assert.equal(parsed.errors.length, 9);
+  assert.equal(parsed.telemetry.errorCount, 10);
+});
+
+test('session model time includes non-streamed generations and checkpoints, with separate stream performance', t => {
+  const parsed = fixture(t, [
+    [0, 'USER_INPUT', 'prompt'],
+    [1, 'PLANNER_RESPONSE', 'reply']
+  ], ({ contextGen, checkpoint }) => {
+    contextGen(1, { refs: [1], usage: [uint(3, 200)], ttft: 2, stream: 4 });
+    contextGen(2, { usage: [uint(3, 500)], ttft: 9, stream: 0 });
+    contextGen(3, { usage: [uint(3, 100)], stream: 2 });
+    contextGen(4, { error: 'failed after timing was recorded', ttft: 3, stream: 1 });
+    checkpoint(5, { elapsed: 7 });
+    checkpoint(6, { elapsed: -1 });
+    checkpoint(7, { elapsed: 0 });
+  })();
+  const { modelTimeMs, generationTimeMs, timedOutputTokens, tps, avgTtftMs } = parsed.telemetry;
+  assert.deepEqual({ modelTimeMs, generationTimeMs, timedOutputTokens, tps, avgTtftMs }, {
+    modelTimeMs: 28000, generationTimeMs: 6000, timedOutputTokens: 300, tps: 50, avgTtftMs: 2000
+  });
+});
 
 test('pure /compact owns multiple checkpoint requests at inclusive bounds and keeps its fee after the next turn', t => {
   const parse = fixture(t, [
@@ -274,4 +524,75 @@ test('the first canceled request still supplies a client context estimate', t =>
   assert.equal(context.usedTokens, 12000);
   assert.equal(context.maxTokens, 512000);
   assert.deepEqual(context.models.map(m => [m.fullName, m.isCurrent, m.usedTokens]), [[neon, true, 12000]]);
+});
+
+test('parseSessionData exposes database workspace metadata when trajectory_metadata_blob is present', t => {
+  const root = mkdtempSync(join(process.cwd(), '.agy-test-workspace-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logs = join(root, 'brain', 'ws-conv', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  mkdirSync(join(root, 'conversations'));
+  writeFileSync(join(logs, 'transcript.jsonl'), JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'hi' }) + '\n');
+  const db = new DatabaseSync(join(root, 'conversations', 'ws-conv.db'));
+  try {
+    db.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB); CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);');
+    const wsUri = 'file:///D:/projects/demo-repo';
+    const wsBlob = field(1, field(1, wsUri));
+    db.prepare("INSERT INTO trajectory_metadata_blob(id, data) VALUES ('main', ?)").run(wsBlob);
+  } finally {
+    db.close();
+  }
+  const parsed = parseSessionData('ws-conv', { appDataDir: root, includeSessions: false });
+  assert.deepEqual(parsed.workspace, { name: 'demo-repo', path: 'D:/projects/demo-repo' });
+});
+
+test('parseSessionData latestTps ignores trailing zero-output aborted requests', t => {
+  const root = mkdtempSync(join(process.cwd(), '.agy-test-zero-tps-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logs = join(root, 'brain', 'zero-tps-conv', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  mkdirSync(join(root, 'conversations'));
+  writeFileSync(
+    join(logs, 'transcript.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'hi' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'ok', input_tokens: 100, output_tokens: 200 })
+    ].join('\n') + '\n'
+  );
+  const db = new DatabaseSync(join(root, 'conversations', 'zero-tps-conv.db'));
+  try {
+    db.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);');
+    const insertGen = db.prepare('INSERT INTO gen_metadata(idx, data) VALUES (?, ?)');
+    const insertStep = db.prepare('INSERT INTO steps(idx, step_type, status, metadata) VALUES (?, ?, ?, ?)');
+    insertStep.run(0, 1, 3, pack(time(0), end(1)));
+    insertStep.run(1, 2, 3, pack(time(1), end(5)));
+    // First generation: 200 output tokens in 2s streaming -> 100 tok/s
+    const g1 = pack(
+      field(1, pack(
+        field(4, pack(uint(2, 100), uint(3, 200))),
+        field(11, uint(1, 1)),
+        field(12, uint(1, 2)),
+        field(21, neon)
+      )),
+      uint(2, 1)
+    );
+    // Trailing failed/zero-output generation: 0 output tokens in 3s -> must not overwrite latestTps with 0
+    const g2 = pack(
+      field(1, pack(
+        field(4, pack(uint(2, 100), uint(3, 0))),
+        field(11, uint(1, 2)),
+        field(12, uint(1, 1)),
+        field(21, neon)
+      )),
+      field(5, 'stream canceled'),
+      uint(2, 1)
+    );
+    insertGen.run(0, g1);
+    insertGen.run(1, g2);
+  } finally {
+    db.close();
+  }
+  const parsed = parseSessionData('zero-tps-conv', { appDataDir: root, includeSessions: false });
+  assert.equal(parsed.telemetry.latestTps, 100);
+  assert.equal(parsed.telemetry.tps, 100);
 });

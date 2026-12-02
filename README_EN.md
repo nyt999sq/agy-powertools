@@ -282,6 +282,42 @@ The extensions listed below are maintained and distributed independently by comm
 
 ## Changelog
 
+### v2.20.0-beta.7
+
+**Beta Improvements & Performance Hardening**
+- `translate` Harden the translator and streaming thinking translation: batch timeout fallback and mixed full/halfwidth placeholder restoration (PR #266), failure retry storm guard / control-bar DOM stability / cache-purge LRU sync (PR #267), original text on hover in replace mode (PR #268), debounced async atomic cache flush / streaming tail `useCache: false` & safe promotion / multi-paragraph free batching (PR #269, thanks @GavinYeow123), and lightweight bare-filename and code-identifier protection (#270)
+- `beta-ai` Decouple step and command summary translation (`betaActivityTranslate`) into an independent toggle that works in manual mode and even with thinking translation disabled (#271)
+- `proxy` Harden Keep-Alive HTTPS proxy tunnel pooling, proxy-scoped TLS session reuse, and split connect/stream timeouts (PR #277, thanks @Hi-Jiajun)
+- `analytics` Add chunked async atomic writes for analytics caches (`db-events-cache.json`, `usage-history-cache.json`) with Windows rename retries and graceful shutdown flush (PR #278, thanks @Hi-Jiajun)
+
+**Includes All v2.19.8 Stable Improvements**
+- `paste` Support 1-32 MiB oversized clipboard plain-text paste saved asynchronously as a local file reference with automatic 14-day / 256 MiB pruning across all 13 UI languages (PR #265, thanks @LeonMinGod)
+- `composer` Fix speed/telemetry filtering and sub-second `xxxms` TTFT, stale pre-compact cache bars, full over-capacity error ring, 1M `<0.1%` display, logarithmic `SpeedIcon`, indented thinking tokens with 13-language notes, and letterboxed SVG hover coordinates (PRs #260, #261, #262, thanks @GavinYeow123)
+- `overview` Fix Overview charts, filters, >100k stack overflow, alias translation guard, and model/ID fallbacks; separate weekly `expired` vs `unstarted` states, add targeted WAL/folder-peer manual refresh, align Overview/Health `recorded`/`retryErrors`/`avgTps` metrics, and pause 15s dashboard polling when hidden or on non-dashboard tabs (PRs #273, #274, #276, #275, thanks @GavinYeow123)
+- `session` Align `telemetry` token totals to SQLite `requests`, deduplicate `errorCount`, include non-streaming/checkpoint durations in `modelTimeMs`, and cache pricing/FX reads by `mtimeMs:size` (#263, thanks @GavinYeow123)
+- `accounts` Re-check `stillDepleted()` before/after candidate lookup and before auto-switch countdown execution, with a single-group `active` fallback (PR #259, thanks @yulong-ge)
+- `sidebar` Harden multi-tab `/btw` side-question tracking DOM/fiber recognition and shared provider cleanup (#272, thanks @foreverchen9)
+
+### v2.20.0-beta.6
+
+**Beta Fixes**
+- `office` Fix local desktop windows reporting `sshKind === 'local'` being misclassified as remote SSH in Office Preview, Local HTML Preview, and Prompt Enhance, and re-probe the host after page reload; restore Office Preview native link opening, delayed sync, and fallback mounting while preventing premature loads on non-Office tab clicks or hovers (PR #251, thanks @we1jia)
+- `ui` Fix ~220px vertical whitespace above the Prompt Enhancer custom instructions textarea in Settings (`.pt-enhance-meta { flex: none }`), and adapt Codex saved-effort preservation and unconfigured model warning for the 3-column picker (PR #255, thanks @nyt999sq)
+
+**Includes All v2.19.7 Stable Improvements**
+- `accounts` Add an auto-switch trigger quota group filter (`autoSwitchQuotaGroup`: `any` / `active` / `gemini` / `claude`) localized across all 13 UI languages (#250, thanks @Ceasers)
+- `quota` Fix quota estimation bounce/jitter double-counting in `segDelta` and harden `cycleStartMs` clipping (#253, thanks @fanchengliu)
+- `sidebar` Keep background `/btw` tasks tracked in the Sidebar Running Group with throttled status checks and expiry (#252, thanks @Ceasers); scope Beta AI turn checks to the current conversation so background sessions do not lock idle or new chats (PR #257, thanks @nyt999sq)
+- `ui` Add a subtle full-perimeter background track to the composer quota halo and throttle the working beam to ~20fps when visible but blurred (#254, thanks @axunhiro-source); launch Windows direct shortcuts with `windowsHide: false` (#256, thanks @sfgawrgarf)
+- `subagent` Add Codex `models_cache.json` and `[desktop]` effort fallbacks with a 15s degraded TTL, and sync live `phase` updates in the Subagent workspace (PR #255, thanks @nyt999sq)
+
+### v2.20.0-beta.5
+
+**Performance & Beta Refinements**
+- `office` Eliminate Office offline preview bottlenecks: cap XLSX preview and search to the first 256 columns (preventing 82 MB JSON blowup on sparse `XFD1000` sheets), add a 30s bounded validated-DOCX cache eliminating O(N^2) disk reads and SHA-256 rehashing across chunks, inflate XLSX ZIP entries in a single pass, stop rewriting the 380-line stylesheet on every 500ms heartbeat, and add 175ms search debounce in both native and Sidecar previews (#245, thanks @GavinYeow123)
+- `perf` Cherry-pick and harden safe optimizations from PR #239 (thanks @Hi-Jiajun): incremental byte-offset `transcript.jsonl` parsing (`fstatSync` short-read guard + 16 MiB cache cap) and 64 KB head-chunk title scanning; `p50`/`p90`/`last` TTFT percentiles, reasoning-tier cache-anomaly separation, and TTFT `stateValueSig` refresh; incremental `'append'` thinking-translation CDP deltas and 2-way ordered free translation; `ino`/`bigint`-stamped proxy settings caching; scoped 30-minute `temperature` negative cache, official `api.openai.com` `prompt_cache_key`, reasoning `maxTokens: 1024` for intent prediction, and Gemini 2.5 Flash thinking-off via unified `#228` reasoning effort
+- Includes all stable features and fixes from `v2.19.6` (`Avg TTFT` column PR #234, multi-device sync & opt-in family-group shared quota pool #237, Windows `agy-node.cmd` & `conhost.exe` fix PR #240 / #238, backend/UI/i18n/auto-allow/proxy fixes PRs #241/#242/#243, subagent MCP & Codex watchdog reliability #244/#247, docked subagent browser occlusion #248, transcript search/DB LRU/workspace caps #245, and CDP/SSH/redirect/launcher security hardening #246)
+
 ### v2.20.0-beta.4
 
 **Features (Beta Pre-release)**

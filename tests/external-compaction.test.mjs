@@ -307,6 +307,56 @@ test('overflow retries one logical step, without replaying a completed write', a
   assert.match(JSON.stringify(requestBodies[2]), /write-1/);
 });
 
+test('OpenAI compaction retries an unsupported output field once on the wire', async t => {
+  const messages = [user('First task'), ...group([call('old-1', 'old')], 'x'.repeat(26000)),
+    { role: 'assistant', content: 'Recent 1' }, { role: 'assistant', content: 'Recent 2' }];
+  const summaryRequests = [];
+  const f = fixture(t, { messages, fetcher: async (_url, init) => {
+    const request = JSON.parse(init.body);
+    if (request.stream) return Response.json(answer('openai'));
+    summaryRequests.push(request);
+    if (request.max_completion_tokens) {
+      return Response.json({ error: { message: 'Unsupported parameter: max_completion_tokens', param: 'max_completion_tokens' } }, { status: 400 });
+    }
+    assert.ok(request.max_tokens > 0);
+    return Response.json(answer('openai'));
+  } });
+  const result = await f.run({ contextWindow: 10_000 });
+  assert.equal(result.ok, true, result.error);
+  assert.ok(summaryRequests.length >= 2);
+  assert.equal(summaryRequests.length % 2, 0);
+  for (let i = 0; i < summaryRequests.length; i += 2) {
+    const { max_completion_tokens: cap, ...original } = summaryRequests[i];
+    assert.ok(cap > 0);
+    assert.deepEqual(summaryRequests[i + 1], { ...original, max_tokens: cap });
+  }
+});
+
+test('compaction merge clips at complete UTF-8 code points', async t => {
+  const messages = [user('First task'), ...group([call('old-1', 'old')], 'x'.repeat(26000)),
+    { role: 'assistant', content: 'Recent 1' }, { role: 'assistant', content: 'Recent 2' }];
+  const unicode = '\u8bc1\u{1f642}';
+  const sourceNotes = [unicode.repeat(5000), 'x' + unicode.repeat(5000), 'xx' + unicode.repeat(5000)];
+  let notes = 0;
+  let merges = 0;
+  const f = fixture(t, { messages,
+    summarizeFn: async ({ prompt }) => {
+      if (prompt.startsWith('Messages ')) return sourceNotes[notes++ % sourceNotes.length];
+      merges++;
+      for (const note of prompt.split('\n---\n')) {
+        assert.ok(note.isWellFormed());
+        assert.doesNotMatch(note, /\uFFFD/);
+        assert.ok(note === 'Compact handoff' || sourceNotes.some(source => source.startsWith(note) && note.includes(unicode)));
+      }
+      return 'Compact handoff';
+    },
+    fetcher: async () => Response.json(answer('openai'))
+  });
+  const result = await f.run({ contextWindow: 10_000 });
+  assert.equal(result.ok, true, result.error);
+  assert.ok(merges > 0);
+});
+
 test('generic 400, quota/auth errors, max_tokens and cancellation are not overflow', async t => {
   for (const err of [{ status: 400, message: 'Invalid parameter' }, { status: 429, providerCode: 'context_length_exceeded' },
     { status: 401, message: 'prompt too long' }, { status: 403, message: 'maximum context length' },

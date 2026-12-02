@@ -164,6 +164,7 @@ test('native host uses the saved channel for startup, manual checks, localizatio
       async send(method, params) {
         if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } };
         if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script' };
+        if (method === 'Runtime.evaluate' && params?.expression?.includes('navigator.userAgent')) return { result: { value: { isHub: true } } };
         if (params?.expression?.startsWith('globalThis.__agyPowertoolsReceive?.(')) {
           vm.runInNewContext(params.expression, { __agyPowertoolsReceive: (_id, value) => { reply = value; } });
         }
@@ -255,6 +256,7 @@ test('real createSettingsStore persists updateChannel end-to-end across settings
       async send(method, params) {
         if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } };
         if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script' };
+        if (method === 'Runtime.evaluate' && params?.expression?.includes('navigator.userAgent')) return { result: { value: { isHub: true } } };
         if (params?.expression?.startsWith('globalThis.__agyPowertoolsReceive?.(')) {
           vm.runInNewContext(params.expression, { __agyPowertoolsReceive: (_id, value) => { reply = value; } });
         }

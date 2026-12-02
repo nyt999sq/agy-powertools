@@ -14,6 +14,73 @@ import {
 } from '../lib/conversation-title-translator.mjs';
 import { createThinkingTranslator } from '../lib/translator.mjs';
 
+test('free translation falls back after 4500ms, then dispatches two segments and emits them in order', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = [];
+  const pending = new Map();
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const translator = createThinkingTranslator({
+    dataDir: null,
+    fetcher: async (url, init) => {
+      if (url.includes('translateHtml')) {
+        requests.push(['html', init.timeoutMs]);
+        return new Promise((_, reject) => {
+          init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+        });
+      }
+      assert.match(url, /translate_a\/single/);
+      const segment = new URLSearchParams(init.body).get('q');
+      requests.push([segment, init.timeoutMs]);
+      return new Promise(resolve => pending.set(segment, text => resolve({
+        ok: true, json: async () => [[[text]]]
+      })));
+    }
+  });
+  const source = ['Inspect the first module.', 'Review the second module.', 'Verify the third module.'];
+  const deltas = [];
+  const run = translator.translate({
+    text: source.join('\n\n'), targetLang: 'zh-CN', useCache: false,
+    onDelta: (delta, text) => deltas.push([delta, text])
+  });
+  assert.deepEqual(requests, [['html', 4500]]);
+  t.mock.timers.tick(4500);
+  await tick();
+  assert.deepEqual(requests, [['html', 4500], [source[0], 4500]]);
+  pending.get(source[0])('第一段');
+  await tick();
+  assert.deepEqual(requests.slice(2), [[source[1], 4500], [source[2], 4500]]);
+  assert.deepEqual(deltas, [['第一段\n\n', '第一段\n\n']]);
+  pending.get(source[2])('第三段');
+  await tick();
+  assert.equal(deltas.length, 1);
+  pending.get(source[1])('第二段');
+  const result = await run;
+  assert.equal(result.transport, 'google-gtx');
+  assert.equal(result.text, '第一段\n\n第二段\n\n第三段');
+  assert.deepEqual(deltas.map(([delta]) => delta), ['第一段\n\n', '第二段\n\n', '第三段']);
+});
+
+test('AI single and batch translation disable thinking only for Gemini 2.5 Flash', async () => {
+  const payloads = [];
+  const translator = createThinkingTranslator({
+    dataDir: null,
+    fetcher: async (_url, init) => {
+      payloads.push(JSON.parse(init.body));
+      return Response.json({ candidates: [{ content: { parts: [{ text: '译文' }] } }] });
+    }
+  });
+  const aiConfig = { provider: 'gemini', model: 'models/Gemini-2.5-Flash-preview', apiKey: 'test-key' };
+  const options = { aiConfig, engine: 'ai', targetLang: 'zh-CN' };
+  await translator.translate({ ...options, text: 'Translate this text.', useCache: false });
+  await translator.translateBatch({ ...options, texts: ['Translate a second text.'] });
+  await translator.translate({
+    ...options, aiConfig: { ...aiConfig, model: 'gemini-2.5-pro' }, text: 'Translate this text.', useCache: false, stream: false
+  });
+  assert.deepEqual(payloads.map(body => body.generationConfig.thinkingConfig), [
+    { thinkingBudget: 0 }, { thinkingBudget: 0 }, undefined
+  ]);
+});
+
 test('resolveConversationServiceConfig strictly accepts loopback endpoints with non-empty CSRF token and rejects SSRF/spoofing', () => {
   assert.deepEqual(
     resolveConversationServiceConfig({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:51234', ANTIGRAVITY_CSRF_TOKEN: 'tok-1' }),

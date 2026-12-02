@@ -449,3 +449,95 @@ test('Overview Progress omits redundant tooltips on progress orb and headline un
   assert.equal(retryTitle.props['data-pt-tip'], 'HTTP 429 Too Many Requests');
   assert.equal(retryTitle.props['data-pt-tip-place'], 'left');
 });
+
+test('ProgressOrb resets hover tilt targets when transitioning to complete so RAF settles and stops', () => {
+  const rafQueue = new Map();
+  let nextRaf = 1;
+  const refs = [];
+  let refIdx = 0;
+  const effects = [];
+  let effectIdx = 0;
+  const canvasCtx = {
+    clearRect() {}, save() {}, restore() {}, setTransform() {}, beginPath() {}, arc() {},
+    fill() {}, stroke() {}, moveTo() {}, lineTo() {}, closePath() {}, roundRect() {},
+    createRadialGradient: () => ({ addColorStop() {} })
+  };
+  const mockWrap = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 40, height: 40 }) };
+  const mockCanvas = { width: 0, height: 0, style: {}, getContext: () => canvasCtx };
+  const R = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useSyncExternalStore: (_, snapshot) => snapshot(),
+    useRef: v => {
+      if (refIdx >= refs.length) refs.push({ current: v });
+      return refs[refIdx++];
+    },
+    useEffect: (fn, deps) => {
+      const slot = effectIdx++;
+      const prev = effects[slot];
+      const changed = !prev || !deps || !prev.deps || deps.some((d, i) => d !== prev.deps[i]);
+      if (changed) effects[slot] = { fn, deps, pending: true, cleanup: prev?.cleanup };
+    }
+  };
+  const flushEffects = () => {
+    for (const e of effects) {
+      if (e?.pending) {
+        e.pending = false;
+        e.cleanup?.();
+        e.cleanup = e.fn() || null;
+      }
+    }
+  };
+  const ctx = vm.createContext({
+    React: R,
+    dq: 'icon',
+    devicePixelRatio: 1,
+    requestAnimationFrame: cb => { const id = nextRaf++; rafQueue.set(id, cb); return id; },
+    cancelAnimationFrame: id => { rafQueue.delete(id); },
+    document: {
+      hidden: false,
+      hasFocus: () => true,
+      documentElement: { classList: { contains: () => false } },
+      createElement: () => ({ dataset: {}, remove() {}, getContext: () => canvasCtx }),
+      head: { append() {} },
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    window: { addEventListener() {}, removeEventListener() {} }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8'), ctx);
+  const panels = ctx.__agyPanels({
+    t: v => v,
+    options: () => ({ progress: true, language: 'zh-CN' }),
+    state: () => null,
+    subscribe: () => () => {},
+    revision: () => 0
+  });
+
+  // 1. Mount orb in running state, bind canvas/wrap refs, and simulate pointer hover tilt
+  refIdx = 0; effectIdx = 0;
+  const runNode = panels.ProgressOrb({ status: 'running', phase: 'thinking', size: 40 });
+  runNode.props.ref.current = mockWrap;
+  runNode.children[0].props.ref.current = mockCanvas;
+  flushEffects();
+  runNode.props.onPointerMove({ clientX: 38, clientY: 2 });
+  assert.equal(rafQueue.size, 1);
+
+  // 2. Complete while pointer is still hovering (no pointerleave fired): tilt targets must reset
+  refIdx = 0; effectIdx = 0;
+  const doneNode = panels.ProgressOrb({ status: 'complete', size: 40 });
+  assert.equal(typeof doneNode.props.onPointerLeave, 'function', 'onPointerLeave stays attached');
+  flushEffects();
+
+  // 3. Step frames forward; RAF must converge and terminate cleanly instead of spinning forever
+  let ts = 1000;
+  let steps = 0;
+  while (rafQueue.size > 0 && steps < 240) {
+    const [id, cb] = rafQueue.entries().next().value;
+    rafQueue.delete(id);
+    ts += 32;
+    cb(ts);
+    steps++;
+  }
+  assert.equal(rafQueue.size, 0, `ProgressOrb RAF must stop after completing while hovered (ran ${steps} frames)`);
+  for (const e of effects) e?.cleanup?.();
+});

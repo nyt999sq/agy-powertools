@@ -239,7 +239,7 @@ export function launchWindowsDirect({
       env: plan.env,
       detached: true,
       stdio: 'ignore',
-      windowsHide: true
+      windowsHide: false
     });
   } catch (error) {
     const detail = String(error?.message || '').trim();

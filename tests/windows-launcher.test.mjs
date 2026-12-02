@@ -175,7 +175,7 @@ test('scripts/launch-windows.mjs builds dynamic proxy plans, scrubs env, clears 
   }
 });
 
-test('launchWindowsDirect spawns detached with windowsHide: true, supports dryRun, and parses CLI args', () => {
+test('launchWindowsDirect spawns detached with windowsHide: false, supports dryRun, and parses CLI args', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-win-direct-spawn-'));
   try {
     const home = join(root, 'home');
@@ -236,7 +236,8 @@ test('launchWindowsDirect spawns detached with windowsHide: true, supports dryRu
     assert.equal(calls[0].opts.cwd, dirname(exe));
     assert.equal(calls[0].opts.detached, true);
     assert.equal(calls[0].opts.stdio, 'ignore');
-    assert.equal(calls[0].opts.windowsHide, true);
+    // Issue #256. A direct shortcut should open the Antigravity window visibly.
+    assert.equal(calls[0].opts.windowsHide, false);
     assert.equal(calls[0].opts.env.ELECTRON_RUN_AS_NODE, undefined);
     assert.equal(calls[0].opts.env.HTTPS_PROXY, 'http://127.0.0.1:7897');
     assert.equal(calls[0].opts.env.GODEBUG, 'http2client=0');
@@ -567,6 +568,90 @@ test('Windows direct launcher helpers inspect, create, reveal, remove, guard unr
     assert.equal(existsSync(expectedShortcut), false);
     assert.equal(existsSync(userLnk), true);
     assert.equal(existsSync(stateFile), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows direct launcher falls back to the installed Node shim when no executable is available (Issue #238)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-win-launcher-shim-'));
+  try {
+    const home = join(root, 'home');
+    const appData = join(root, 'roaming & profile');
+    const systemRoot = join(root, 'system');
+    const dataDir = join(root, 'data');
+    const pluginDir = join(root, "owner's plugin !");
+    const nodeDir = join(appData, 'Antigravity', 'bin');
+    mkdirSync(nodeDir, { recursive: true });
+    const shim = join(nodeDir, 'agy-node.cmd');
+    writeFileSync(shim, '@echo off\r\n');
+    const options = {
+      platform: 'win32', home, dataDir, pluginDir, sandbox: true,
+      env: { APPDATA: appData, windir: systemRoot },
+      execPath: '', winSourceExe: join(root, 'Antigravity.exe')
+    };
+
+    const inspected = inspectWindowsDirectLauncher(options);
+    assert.equal(inspected.nodePath, shim);
+    assert.ok(inspected.cliCommand.includes('agy-node.cmd'));
+    assert.ok(inspected.cliCommand.includes("owner''s plugin !"));
+    const script = join(pluginDir, 'scripts', 'launch-windows.mjs');
+    const created = createWindowsDirectLauncher({ ...options, runPowerShell(_script, env) {
+      assert.equal(env.AGY_LNK_TARGET, join(systemRoot, 'System32', 'cmd.exe'));
+      assert.equal(env.AGY_LNK_ARGS, `/d /v:off /s /c ""${shim}" "${script}""`);
+      return env.AGY_LNK_PATH;
+    } });
+    assert.equal(created.nodePath, shim);
+    assert.equal(created.cliCommand, inspected.cliCommand);
+    assert.throws(() => createWindowsDirectLauncher({
+      ...options, pluginDir: join(root, 'plugin %TEMP%'), runPowerShell: () => assert.fail('must not expand a launcher path')
+    }), /paths cannot contain %/);
+
+    const nodeExe = join(nodeDir, 'agy-node.exe');
+    writeFileSync(nodeExe, '');
+    assert.equal(inspectWindowsDirectLauncher(options).nodePath, nodeExe);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the generated Windows shortcut executes a bundled Node shim and preserves argument quoting (Issue #238)', { skip: process.platform !== 'win32' }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-win-shim-link-'));
+  try {
+    const home = join(root, 'home');
+    const appData = join(root, 'Roaming & cache !');
+    const pluginDir = join(root, "owner's plugin & config !");
+    const nodeDir = join(appData, 'Antigravity', 'bin');
+    const shim = join(nodeDir, 'agy-node.cmd');
+    const launchScript = join(pluginDir, 'scripts', 'launch-windows.mjs');
+    const fakeExe = join(root, 'Antigravity.exe');
+    const output = join(root, 'argv.json');
+    mkdirSync(nodeDir, { recursive: true });
+    mkdirSync(dirname(launchScript), { recursive: true });
+    writeFileSync(fakeExe, '');
+    writeFileSync(shim, '@echo off\r\n"%AGY_SHIM_TEST_NODE%" %*\r\n');
+    writeFileSync(launchScript, [
+      "import { writeFileSync } from 'node:fs';",
+      'writeFileSync(process.env.AGY_SHIM_TEST_OUTPUT, JSON.stringify(process.argv.slice(1)));'
+    ].join('\n'));
+
+    const created = createWindowsDirectLauncher({
+      platform: 'win32', home, dataDir: join(root, 'data'), pluginDir, sandbox: true,
+      env: { APPDATA: appData, SystemRoot: process.env.SystemRoot }, execPath: '', winSourceExe: fakeExe
+    });
+    const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', [
+      '$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($env:AGY_SHIM_TEST_LINK)',
+      '$shortcut.Arguments = $shortcut.Arguments.Insert($shortcut.Arguments.Length - 1, \' --dry-run "two words"\')',
+      '$shortcut.Save()',
+      '$child = Start-Process -FilePath $env:AGY_SHIM_TEST_LINK -WindowStyle Hidden -PassThru -Wait -ErrorAction Stop',
+      'exit $child.ExitCode'
+    ].join('\n')], {
+      env: { ...process.env, AGY_SHIM_TEST_LINK: created.shortcutPath, AGY_SHIM_TEST_NODE: process.execPath, AGY_SHIM_TEST_OUTPUT: output },
+      encoding: 'utf8', windowsHide: true, timeout: 15000
+    });
+    assert.equal(run.status, 0, run.stderr || run.error?.message);
+    assert.equal(created.nodePath, shim);
+    assert.deepEqual(JSON.parse(readFileSync(output, 'utf8')), [launchScript, '--dry-run', 'two words']);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, promises as fsp, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -12,6 +12,7 @@ import {
   buildAgentTurnRequest,
   buildCompletionRequest,
   clearProviderWebSearchCache,
+  clearTemperatureUnsupportedCache,
   completeAgentTurn,
   completeText,
   isLoopbackHost,
@@ -64,6 +65,102 @@ function makeJsonResponse(data, { status = 200, headers = { 'content-type': 'app
   };
 }
 
+test('temperature negative cache is scoped, expires, clears and requires a successful retry', async t => {
+  const base = { provider: 'openai', baseUrl: 'https://relay.example.com/v1', model: 'o3-mini', apiKey: 'test-key', prompt: 'Run', temperature: 0.3 };
+  const success = () => makeJsonResponse({ choices: [{ message: { content: 'Done' } }] });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const temperatures = [];
+  let failRetry = true;
+  const fetcher = async (_url, init) => {
+    const { temperature } = JSON.parse(init.body);
+    temperatures.push(temperature);
+    if (temperature !== undefined) return makeJsonResponse({ error: { message: 'Unsupported parameter: temperature' } }, { status: 400 });
+    return failRetry ? makeJsonResponse({}, { status: 503 }) : success();
+  };
+  const request = { ...base, fetcher };
+  await assert.rejects(completeText(request), /HTTP 503/);
+  failRetry = false;
+  await completeText(request);
+  await streamText(request);
+  await completeText({ ...request, model: 'o4-mini' });
+  assert.deepEqual(temperatures, [0.3, undefined, 0.3, undefined, undefined, 0.3, undefined]);
+  await completeText({ ...base, fetcher: async (_url, init) => {
+    assert.equal(JSON.parse(init.body).temperature, 0.3);
+    return success();
+  } });
+  now += 30 * 60 * 1000;
+  await completeText(request);
+  clearTemperatureUnsupportedCache(fetcher);
+  await completeText(request);
+  assert.deepEqual(temperatures.slice(-4), [0.3, undefined, 0.3, undefined]);
+});
+
+test('OpenAI prompt caching is restricted to official endpoints and falls back on key rejection', async () => {
+  const systemPrompt = 'stable context '.repeat(100);
+  const base = { protocol: 'openai', model: 'gpt-4.1-mini', systemPrompt, messages: [{ role: 'user', content: 'Run' }] };
+  const build = (baseUrl, protocol = 'openai', promptCacheKey) =>
+    JSON.parse(buildAgentTurnRequest({ ...base, endpoint: { protocol, baseUrl }, promptCacheKey }).init.body);
+  const official = 'https://api.openai.com/v1';
+  const derived = build(official).prompt_cache_key;
+  assert.match(derived, /^agy-[a-f0-9]{16}$/);
+  assert.equal(build(official, 'openai-responses').prompt_cache_key, derived);
+  assert.equal(build(official, 'openai', 'explicit-key').prompt_cache_key, 'explicit-key');
+  assert.equal(build(official, 'anthropic', 'explicit-key').system, systemPrompt.trim());
+  for (const url of ['https://api.openai.com.example.com/v1', 'https://api.openai.com:444/v1', 'http://api.openai.com/v1']) {
+    assert.equal(build(url, 'openai', 'explicit-key').prompt_cache_key, undefined);
+  }
+
+  const success = () => makeJsonResponse({ choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }] });
+  const request = { ...base, baseUrl: official, apiKey: 'test-key', stream: false };
+  const keys = [];
+  const fetcher = async (_url, init) => {
+    const key = JSON.parse(init.body).prompt_cache_key;
+    keys.push(key);
+    if (key) return makeJsonResponse({ error: { param: 'prompt_cache_key', message: 'Unsupported parameter' } }, { status: 400 });
+    return success();
+  };
+  assert.equal((await completeAgentTurn({ ...request, fetcher })).ok, true);
+  assert.equal((await completeAgentTurn({ ...request, fetcher })).ok, true);
+  assert.deepEqual(keys, [derived, undefined, undefined]);
+
+  const redirectedKeys = [];
+  const result = await completeText({ ...request, prompt: 'Run', promptCacheKey: 'explicit-key',
+    fetcher: async (url, init) => {
+      redirectedKeys.push(JSON.parse(init.body).prompt_cache_key);
+      if (url.startsWith(official)) {
+        return makeJsonResponse(null, { status: 307, headers: { location: 'https://relay.example.com/v1/chat/completions' } });
+      }
+      return success();
+    }
+  });
+  assert.equal(result, 'Done');
+  assert.deepEqual(redirectedKeys, ['explicit-key', undefined]);
+});
+
+test('intent prediction raises reasoning-model token limits and switches off Gemini Flash thinking', async () => {
+  const predictor = createIntentPredictor();
+  const payloads = [];
+  for (const [provider, model] of [['openai', 'o3-mini'], ['openai', 'gpt-4.1-mini'], ['gemini', 'models/gemini-2.5-flash']]) {
+    const result = await predictor.predict({
+      conversationId: 'reasoning-limits', turnId: model, language: 'en',
+      turns: [{ user: 'Build the backend.', assistant: 'The backend is ready.' }],
+      aiConfig: { provider, model, apiKey: 'test-key' },
+      fetcher: async (_url, init) => {
+        payloads.push(JSON.parse(init.body));
+        const text = 'Run the tests';
+        return provider === 'gemini'
+          ? makeJsonResponse({ candidates: [{ content: { parts: [{ text }] } }] })
+          : makeJsonResponse({ choices: [{ message: { content: text } }] });
+      }
+    });
+    assert.equal(result.suggestion, 'Run the tests');
+  }
+  assert.equal(payloads[0].max_tokens, 1024);
+  assert.equal(payloads[1].max_tokens, 256);
+  assert.deepEqual(payloads[2].generationConfig.thinkingConfig, { thinkingBudget: 0 });
+});
+
 function makeWebStreamResponse(chunks, { status = 200, contentType = 'text/event-stream' } = {}) {
   const encoder = new TextEncoder();
   let idx = 0;
@@ -84,6 +181,79 @@ function makeWebStreamResponse(chunks, { status = 200, contentType = 'text/event
     body
   };
 }
+
+test('direct AI model discovery keeps credentials on same-origin redirects and strips them for every subsequent origin', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-ai-redirect-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const relay = 'https://relay.example.test';
+  const mirror = 'https://mirror.example.test';
+  for (const [provider, authHeader] of [
+    ['openai', 'authorization'], ['anthropic', 'x-api-key'], ['gemini', 'x-goog-api-key']
+  ]) {
+    await t.test(provider, async sub => {
+      const calls = [];
+      const locations = ['/other/models', `${mirror}/models`, `${relay}/final/models`];
+      sub.mock.method(globalThis, 'fetch', async (url, init) => {
+        calls.push({ url, init });
+        if (locations.length) return new Response(null, { status: 307, headers: { Location: locations.shift() } });
+        return Response.json({ data: [], models: [] });
+      });
+      const result = await listModels({ provider, baseUrl: relay, apiKey: 'fixture-key', home, env: {} });
+      assert.equal(result.ok, true);
+      assert.deepEqual(calls.slice(1).map(call => call.url), [`${relay}/other/models`, `${mirror}/models`, `${relay}/final/models`]);
+      assert.ok(calls.every(call => call.init.redirect === 'manual' && call.init.method === 'GET'));
+      assert.match(new Headers(calls[0].init.headers).get(authHeader), /fixture-key/);
+      assert.equal(new Headers(calls[1].init.headers).get(authHeader), new Headers(calls[0].init.headers).get(authHeader));
+      assert.equal(new Headers(calls[2].init.headers).has(authHeader), false);
+      assert.equal(new Headers(calls[3].init.headers).has(authHeader), false);
+    });
+  }
+});
+
+test('AI completion follows loopback redirects with the correct method, body and headers', async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    const calls = [];
+    const result = await completeText({
+      provider: 'openai', baseUrl: 'http://127.0.0.1:8080/v1', model: 'fixture', apiKey: 'fixture-key', prompt: 'Hello',
+      fetcher: async (url, init) => {
+        calls.push({ url, init });
+        if (calls.length === 1) return makeJsonResponse({}, { status, headers: { Location: '/relay?alt=sse' } });
+        return makeJsonResponse({ choices: [{ message: { content: 'hello' } }] });
+      }
+    });
+    assert.equal(result, 'hello');
+    assert.equal(calls.length, 2);
+    const [initial, final] = calls;
+    assert.equal(final.url, 'http://127.0.0.1:8080/relay?alt=sse');
+    assert.equal(final.init.redirect, 'manual');
+    assert.equal(new Headers(final.init.headers).get('authorization'), 'Bearer fixture-key');
+    const preserveBody = status === 307 || status === 308;
+    assert.equal(final.init.method, preserveBody ? 'POST' : 'GET');
+    assert.equal(final.init.body, preserveBody ? initial.init.body : undefined);
+    assert.equal(new Headers(final.init.headers).has('content-type'), preserveBody);
+  }
+});
+
+test('AI model discovery rejects downgrades, invalid destinations and a sixth redirect', async () => {
+  for (const [location, error, expectedCalls] of [
+    ['http://127.0.0.1:8080/models', /HTTPS to HTTP/, 1],
+    ['file:///models', /Unsupported protocol/, 1],
+    ['https://user:pass@relay.example.test/models', /embed credentials/, 1],
+    ['/loop', /five redirects/, 6]
+  ]) {
+    let calls = 0;
+    const result = await listModels({
+      provider: 'anthropic', baseUrl: 'https://relay.example.test', apiKey: 'fixture-key',
+      fetcher: async () => {
+        calls += 1;
+        return new Response(null, { status: 302, headers: { Location: location } });
+      }
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, error);
+    assert.equal(calls, expectedCalls);
+  }
+});
 
 // ============================================================================
 // 1. lib/ai-provider.mjs tests (4 protocols: openai, openai-responses, anthropic, gemini)
@@ -1145,6 +1315,66 @@ test('maskTechnicalMarkdown and unmaskTechnicalMarkdown are collision-free, pres
   assert.equal(audited.ok, false);
   assert.equal(audited.missing.length, 1);
   assert.equal(audited.missing[0].placeholder, tokens[0].placeholder);
+
+  // CRLF line endings must close fenced code blocks and match horizontal rules properly
+  const crlfSample = 'Before block.\r\n```js\r\nconst x = 1;\r\n```\r\n---\r\nAfter block prose.';
+  const crlfRes = maskTechnicalMarkdown(crlfSample);
+  assert.ok(crlfRes.masked.includes('Before block.'), 'prose before CRLF fence stays translatable');
+  assert.ok(crlfRes.masked.includes('After block prose.'), 'prose after CRLF closing fence must not be swallowed');
+  assert.equal(crlfRes.masked.includes('const x = 1'), false);
+  assert.equal(crlfRes.tokens.filter(t => t.kind === 'fenced-code').length, 1);
+  assert.equal(crlfRes.tokens.filter(t => t.kind === 'hr').length, 1);
+  assert.equal(unmaskTechnicalMarkdown(crlfRes.masked, crlfRes.tokens).text, crlfSample);
+
+  const mixedFullwidth = maskTechnicalMarkdown('Check `foo()` and `bar()` now.');
+  const mangledMixed = mixedFullwidth.masked
+    .replace('{{0}}', '{｛０｝}')
+    .replace('{{1}}', '｛{ １ }｝');
+  const restoredMixed = unmaskTechnicalMarkdown(mangledMixed, mixedFullwidth.tokens);
+  assert.equal(restoredMixed.ok, true);
+  assert.equal(restoredMixed.text, 'Check `foo()` and `bar()` now.');
+});
+
+test('maskTechnicalMarkdown preserves bare filenames and structural code tokens verbatim', () => {
+  const values = [
+    'package.json', 'README.md', 'lib.mjs:42', 'app.ts#L10-L20', 'App.tsx:5:8',
+    'settings.toml', 'go.mod', 'routes.test.ts#L10', 'parse_config', 'MAX_RETRY_COUNT',
+    'retryErrors', 'isBufferedTailFlush', '--force', '--no-ff', '--max-old-space-size',
+    '$ENV_VAR', '$HOME', '%APPDATA%', '@scope/pkg', '@my-scope/pkg.js',
+    'obj.method()', 'fs.statSync(filePath)', 'obj.go()', 'obj.set({ enabled: true })'
+  ];
+  const sample = `Check these: (${values.join(', ')}).`;
+  const { masked, tokens } = maskTechnicalMarkdown(sample);
+  assert.deepEqual(tokens.map(token => token.value), values);
+  assert.equal(masked, `Check these: (${tokens.map(token => token.placeholder).join(', ')}).`);
+  assert.equal(unmaskTechnicalMarkdown(masked, tokens).text, sample);
+
+  const punctuation = maskTechnicalMarkdown('Review README.md. Then install @scope/pkg...');
+  assert.equal(punctuation.masked, 'Review {{0}}. Then install {{1}}...');
+
+  const inlineArgument = 'Call obj.method(`README.md`) with lib/file.ts.';
+  const nested = maskTechnicalMarkdown(inlineArgument);
+  assert.deepEqual(nested.tokens.map(token => token.value), ['`README.md`', 'lib/file.ts']);
+  assert.equal(unmaskTechnicalMarkdown(nested.masked, nested.tokens).text, inlineArgument);
+});
+
+test('maskTechnicalMarkdown leaves ordinary prose and ambiguous dotted words translatable', () => {
+  const prose = 'Checking Summary in Antigravity, e.g. i.e. v2.19.7 done.Next, real-time and end-to-end.';
+  for (const sample of [prose, 'profile.jsonish', 'retryErrors.Next', 'word--force', 'créateCache', 'Dockerfile']) {
+    assert.deepEqual(maskTechnicalMarkdown(sample), { masked: sample, tokens: [] });
+  }
+});
+
+test('shouldSkipTranslation retains short foreign prose around protected code', () => {
+  for (const sample of [
+    'Update package.json and fix retryErrors', 'Check README.md and retryErrors.',
+    'Fix parse_config', 'Fix 文件 retryErrors', 'שלום package.json'
+  ]) {
+    assert.equal(shouldSkipTranslation(sample, 'zh-CN'), false, sample);
+  }
+  assert.equal(shouldSkipTranslation('Die check.json', 'en'), false);
+  assert.equal(shouldSkipTranslation('package.json --force', 'zh-CN'), true);
+  assert.equal(shouldSkipTranslation('package.json --force retryErrors', 'zh-CN'), true);
 });
 
 test('shouldSkipTranslation skips empty, code-only, symbol-only, and same-language text while translating foreign text', () => {
@@ -1186,6 +1416,24 @@ test('shouldSkipTranslation skips empty, code-only, symbol-only, and same-langua
   assert.equal(shouldSkipTranslation('กำลังตรวจสอบการตั้งค่า API และ JSON สำหรับพร็อกซี', 'th'), true);
   assert.equal(shouldSkipTranslation('Let us inspect the proxy settings carefully.', 'th'), false);
   assert.equal(shouldSkipTranslation('กำลังตรวจสอบการตั้งค่าพร็อกซี', 'en'), false);
+});
+
+test('free translation sends placeholders and restores bare technical tokens', async () => {
+  const requests = [];
+  const translator = createThinkingTranslator({
+    dataDir: null,
+    fetcher: async (_url, { body }) => {
+      const [[[source]]] = JSON.parse(body);
+      requests.push(source);
+      return makeJsonResponse([['更新 {{0}} 并修复 {{1}}。']]);
+    }
+  });
+  const result = await translator.translate({
+    text: 'Update package.json and fix retryErrors.', targetLang: 'zh-CN', engine: 'free'
+  });
+  assert.deepEqual(requests, ['Update {{0}} and fix {{1}}.']);
+  assert.equal(result.skipped, false);
+  assert.equal(result.text, '更新 package.json 并修复 retryErrors。');
 });
 
 test('translateGoogleHtml, translateGoogleGtx, and translateMicrosoftEdge format requests properly and unescape HTML once', async () => {
@@ -1622,6 +1870,321 @@ test('translateBatch handles dedup, Google HTML / Edge batch fallback, token fal
   } finally {
     rmSync(aiPersistDir, { recursive: true, force: true });
   }
+});
+
+test('translateGoogleHtmlBatch / translateMicrosoftEdgeBatch propagate TIMEOUT instead of AbortError, and batch token-drop fallback deprioritizes failed transport', async () => {
+  const hangingFetcher = (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason || new Error('aborted')), { once: true });
+  });
+
+  await assert.rejects(
+    () => translateGoogleHtmlBatch(['Hello world'], 'zh-CN', { fetcher: hangingFetcher, timeoutMs: 25 }),
+    err => err?.name === 'TimeoutError' && err?.code === 'TIMEOUT'
+  );
+  await assert.rejects(
+    () => translateMicrosoftEdgeBatch(['Hello world'], 'zh-CN', { fetcher: hangingFetcher, timeoutMs: 25 }),
+    err => err?.name === 'TimeoutError' && err?.code === 'TIMEOUT'
+  );
+
+  // External abort still throws AbortError
+  const extCtrl = new AbortController();
+  setTimeout(() => extCtrl.abort(new Error('cancelled by caller')), 10);
+  await assert.rejects(
+    () => translateGoogleHtmlBatch(['Hello world'], 'zh-CN', { fetcher: hangingFetcher, signal: extCtrl.signal, timeoutMs: 500 }),
+    err => err?.name === 'AbortError'
+  );
+
+  // Batch timeout on google-html falls back to edge batch cleanly
+  const called = [];
+  const translator = createThinkingTranslator({
+    dataDir: null,
+    fallbackTimeoutMs: 30,
+    fetcher: async (url, init) => {
+      called.push(url);
+      if (url.includes('translate-pa.googleapis.com')) {
+        return await hangingFetcher(url, init);
+      }
+      if (url.includes('edge.microsoft.com')) {
+        const list = JSON.parse(init.body);
+        return makeJsonResponse(list.map(s => `[EDGE-FB] ${s}`));
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }
+  });
+  const timeoutRes = await translator.translateBatch({
+    items: ['Checking timeout fallback', 'Verifying edge rescue'],
+    targetLang: 'zh-CN',
+    engine: 'free'
+  });
+  assert.equal(timeoutRes.ok, true);
+  assert.equal(timeoutRes.transport, 'edge');
+  assert.equal(timeoutRes.results[0].text, '[EDGE-FB] Checking timeout fallback');
+  assert.equal(called.some(u => u.includes('translate-pa.googleapis.com')), true);
+  assert.equal(called.some(u => u.includes('edge.microsoft.com')), true);
+
+  // When google-html batch drops a placeholder, single-item fallback tries non-google-html transport first
+  const retryOrder = [];
+  const tDrop = createThinkingTranslator({
+    dataDir: null,
+    fetcher: async (url, init) => {
+      if (url.includes('translate-pa.googleapis.com')) {
+        const list = JSON.parse(init.body)[0][0];
+        if (list.length > 1) {
+          retryOrder.push('google-html-batch');
+          return makeJsonResponse([list.map(s => (s.includes('{{0}}') ? '已丢弃' : `[GHTML] ${s}`))]);
+        }
+        retryOrder.push('google-html-single');
+        return makeJsonResponse([[`[GHTML-S] ${list[0]}`]]);
+      }
+      if (url.includes('translate.googleapis.com')) {
+        retryOrder.push('google-gtx-single');
+        const q = decodeURIComponent(String(init.body || '').replace(/^q=/, ''));
+        return makeJsonResponse([[[`[GTX] ${q}`, q]]]);
+      }
+      if (url.includes('edge.microsoft.com')) {
+        retryOrder.push('edge-single');
+        const list = JSON.parse(init.body);
+        return makeJsonResponse(list.map(s => `[EDGE] ${s}`));
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }
+  });
+  const dropRes = await tDrop.translateBatch({
+    items: ['Normal summary line', 'Updating `settings.json` safely'],
+    targetLang: 'zh-CN',
+    engine: 'free'
+  });
+  assert.equal(dropRes.ok, true);
+  assert.equal(dropRes.results[1].text, '[GTX] Updating `settings.json` safely');
+  assert.deepEqual(retryOrder, ['google-html-batch', 'google-gtx-single']);
+});
+
+test('createThinkingTranslator debounced async cache persistence coalesces writes, flushes cleanly, and prevents purgeCache resurrection', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-tr-debounce-'));
+  try {
+    const cacheFile = join(dir, 'thinking-translate-cache.json');
+    const translator = createThinkingTranslator({
+      dataDir: dir,
+      persistDebounceMs: 40,
+      fetcher: async (url, init) => {
+        assert.ok(url.includes('translate-pa.googleapis.com'));
+        const list = JSON.parse(init.body)[0][0];
+        return makeJsonResponse([list.map(s => `[ZH] ${s}`)]);
+      }
+    });
+
+    await translator.translate({ text: 'First cached sentence.', targetLang: 'zh-CN', engine: 'free' });
+    await translator.translate({ text: 'Second cached sentence.', targetLang: 'zh-CN', engine: 'free' });
+    // Debounce window not elapsed yet: no synchronous write yet
+    assert.equal(existsSync(cacheFile), false);
+
+    // Wait for debounced async write to complete
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(existsSync(cacheFile), true);
+    const reloaded = createThinkingTranslator({
+      dataDir: dir,
+      fetcher: async () => { throw new Error('must hit disk cache'); }
+    });
+    const hit1 = await reloaded.translate({ text: 'First cached sentence.', targetLang: 'zh-CN', engine: 'free' });
+    const hit2 = await reloaded.translate({ text: 'Second cached sentence.', targetLang: 'zh-CN', engine: 'free' });
+    assert.equal(hit1.cached, true);
+    assert.equal(hit2.cached, true);
+
+    // Schedule another debounced write, then call purgeCache() immediately -> cache file MUST NOT resurrect!
+    await translator.translate({ text: 'Third sentence before purge.', targetLang: 'zh-CN', engine: 'free' });
+    translator.purgeCache();
+    assert.equal(existsSync(cacheFile), false);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(existsSync(cacheFile), false, 'purged cache must not be resurrected by pending debounced async write');
+
+    // flushCache() writes dirty state synchronously before shutdown
+    await translator.translate({ text: 'Fourth sentence flushed on stop.', targetLang: 'zh-CN', engine: 'free' });
+    assert.equal(existsSync(cacheFile), false);
+    translator.flushCache();
+    assert.equal(existsSync(cacheFile), true);
+    const reloadedAfterFlush = createThinkingTranslator({
+      dataDir: dir,
+      fetcher: async () => { throw new Error('must hit flushed disk cache'); }
+    });
+    const hit4 = await reloadedAfterFlush.translate({ text: 'Fourth sentence flushed on stop.', targetLang: 'zh-CN', engine: 'free' });
+    assert.equal(hit4.cached, true);
+    assert.equal(hit4.text, '[ZH] Fourth sentence flushed on stop.');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createThinkingTranslator batches remaining paragraphs on multi-paragraph free translate when winning transport supports batch POST', async () => {
+  const requestSizes = [];
+  const translator = createThinkingTranslator({
+    dataDir: null,
+    fetcher: async (url, init) => {
+      if (url.includes('translate-pa.googleapis.com')) {
+        const list = JSON.parse(init.body)[0][0];
+        requestSizes.push(list.length);
+        return makeJsonResponse([list.map(s => `[ZH] ${s}`)]);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }
+  });
+
+  const paras = [
+    'Paragraph one opens the analysis.',
+    'Paragraph two inspects `auth.ts`.',
+    '```js\nconst unchanged = 1;\n```',
+    'Paragraph four checks lib/translator.mjs.',
+    'Paragraph five validates edge cases.',
+    'Paragraph six summarizes the fix.'
+  ];
+  const deltas = [];
+  const res = await translator.translate({
+    text: paras.join('\n\n'),
+    targetLang: 'zh-CN',
+    engine: 'free',
+    onDelta: chunk => deltas.push(chunk)
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.tokensIntact, true);
+  // First request sends paragraph 0 alone for fast TTFB; second request batches all 4 remaining translatable paragraphs in 1 POST
+  assert.deepEqual(requestSizes, [1, 4]);
+  assert.equal(deltas.join(''), res.text);
+  assert.equal(
+    res.text,
+    [
+      '[ZH] Paragraph one opens the analysis.',
+      '[ZH] Paragraph two inspects `auth.ts`.',
+      '```js\nconst unchanged = 1;\n```',
+      '[ZH] Paragraph four checks lib/translator.mjs.',
+      '[ZH] Paragraph five validates edge cases.',
+      '[ZH] Paragraph six summarizes the fix.'
+    ].join('\n\n')
+  );
+});
+
+function holdCacheRename(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-tr-rename-'));
+  const cachePath = join(dir, 'thinking-translate-cache.json');
+  const { promise: entered, resolve: markEntered } = Promise.withResolvers();
+  const { promise: gate, resolve: release } = Promise.withResolvers();
+  const { promise: settled, resolve: markSettled } = Promise.withResolvers();
+  const rename = fsp.rename;
+  let started = false;
+  const keepAlive = setInterval(() => {}, 1000);
+  t.mock.method(fsp, 'rename', async (source, target) => {
+    assert.equal(target, cachePath);
+    started = true;
+    markEntered();
+    try {
+      await gate;
+      await rename(source, target);
+    } finally {
+      markSettled();
+    }
+  });
+  async function finishRename() {
+    release();
+    if (started) await settled;
+    // Let the translator reconcile the completed filesystem operation.
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  t.after(async () => {
+    clearInterval(keepAlive);
+    await finishRename();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const translator = createThinkingTranslator({
+    dataDir: dir,
+    persistDebounceMs: 10,
+    fetcher: async (_url, init) => makeJsonResponse([JSON.parse(init.body)[0][0].map(s => `[ZH] ${s}`)])
+  });
+  const translate = text => translator.translate({ text, targetLang: 'zh-CN', engine: 'free' });
+  const diskValues = () => JSON.parse(readFileSync(cachePath, 'utf8')).entries.map(([, entry]) => entry.value);
+  return { dir, cachePath, entered, translate, translator, finishRename, diskValues };
+}
+
+test('flushCache commits an in-flight snapshot and reconciles a late rename after a newer flush', { timeout: 5000 }, async t => {
+  const cache = holdCacheRename(t);
+  await cache.translate('First persisted sentence.');
+  await cache.entered;
+  assert.equal(existsSync(cache.cachePath), false);
+  cache.translator.flushCache();
+  assert.deepEqual(cache.diskValues(), ['[ZH] First persisted sentence.']);
+
+  await cache.translate('Second persisted sentence.');
+  cache.translator.flushCache();
+  const expected = ['[ZH] First persisted sentence.', '[ZH] Second persisted sentence.'];
+  assert.deepEqual(cache.diskValues(), expected);
+  await cache.finishRename();
+  assert.deepEqual(cache.diskValues(), expected);
+  assert.deepEqual(readdirSync(cache.dir), ['thinking-translate-cache.json']);
+});
+
+test('purgeCache removes a stale snapshot whose rename was already dispatched', { timeout: 5000 }, async t => {
+  const cache = holdCacheRename(t);
+  await cache.translate('Sentence held in a temporary file.');
+  await cache.entered;
+  assert.deepEqual(cache.translator.purgeCache(), { ok: true, cleared: true });
+  assert.equal(existsSync(cache.cachePath), false);
+  await cache.finishRename();
+  assert.equal(existsSync(cache.cachePath), false);
+  assert.deepEqual(readdirSync(cache.dir), []);
+});
+
+test('multi-paragraph batching uses the configured timeout and switches transport for the next chunk', async () => {
+  const order = [];
+  const translator = createThinkingTranslator({
+    dataDir: null,
+    maxChunkChars: 75,
+    fallbackTimeoutMs: 20,
+    fetcher: async (url, init) => {
+      if (url.includes('translate-pa.googleapis.com')) {
+        const list = JSON.parse(init.body)[0][0];
+        order.push(`html:${list.length}`);
+        if (list.length === 1) return makeJsonResponse([[`[HTML] ${list[0]}`]]);
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+        });
+      }
+      if (url.includes('translate.googleapis.com')) {
+        order.push('gtx');
+        throw new Error('GTX unavailable');
+      }
+      const list = JSON.parse(init.body);
+      order.push(`edge:${list.length}`);
+      return makeJsonResponse(list.map(s => `[EDGE] ${s}`));
+    }
+  });
+  const paragraphs = Array.from({ length: 5 }, (_, i) => `Paragraph ${i} has enough content.`);
+  const result = await translator.translate({ text: paragraphs.join('\n\n'), targetLang: 'zh-CN', engine: 'free' });
+  assert.deepEqual(order, ['html:1', 'html:2', 'gtx', 'edge:1', 'edge:1', 'edge:2']);
+  assert.equal(result.text, paragraphs.map((p, i) => `${i === 0 ? '[HTML]' : '[EDGE]'} ${p}`).join('\n\n'));
+});
+
+test('multi-paragraph batching tries another transport first when a placeholder is dropped', async () => {
+  const order = [];
+  const translator = createThinkingTranslator({
+    dataDir: null,
+    fetcher: async (url, init) => {
+      if (url.includes('translate-pa.googleapis.com')) {
+        const list = JSON.parse(init.body)[0][0];
+        order.push(`html:${list.length}`);
+        return makeJsonResponse([list.map(s => s.includes('{{0}}') ? 'Missing token' : `[HTML] ${s}`)]);
+      }
+      assert.ok(url.includes('translate.googleapis.com'));
+      order.push('gtx');
+      const q = new URLSearchParams(init.body).get('q');
+      return makeJsonResponse([[[`[GTX] ${q}`, q]]]);
+    }
+  });
+  const result = await translator.translate({
+    text: 'First paragraph.\n\nCheck `settings.json`.\n\nLast paragraph.',
+    targetLang: 'zh-CN',
+    engine: 'free'
+  });
+  assert.deepEqual(order, ['html:1', 'html:2', 'gtx']);
+  assert.equal(result.text, '[HTML] First paragraph.\n\n[GTX] Check `settings.json`.\n\n[HTML] Last paragraph.');
+  assert.equal(result.tokensIntact, true);
 });
 
 // ============================================================================
@@ -2962,7 +3525,9 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
       translator: {
         async translate(args) {
           translateCalls.push(args);
-          args.onDelta?.('翻译结果', '翻译结果');
+          args.onDelta?.('翻译', '翻译');
+          await new Promise(resolve => setTimeout(resolve, 40));
+          args.onDelta?.('结果', '翻译结果');
           return { ok: true, text: '翻译结果', engine: args.engine, cached: false };
         },
         purgeCache() {}
@@ -2977,9 +3542,11 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
       connect: async () => {
         const listeners = new Set();
         const replies = [];
+        const deltas = [];
         const client = {
           listeners,
           replies,
+          deltas,
           onEvent(fn) { listeners.add(fn); },
           emit(event) { return Promise.all([...listeners].map(fn => fn(event))); },
           socket: { addEventListener() {}, close() {} },
@@ -2989,13 +3556,15 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
             if (method === 'Runtime.evaluate') {
               const expr = String(params.expression || '');
               if (expr.includes('navigator.userAgent')) {
-                return { result: { value: { ua: 'Antigravity/2.35.2', sshKind: '', sshHost: '', title: target.title } } };
+                return { result: { value: { ua: 'Antigravity/2.35.2', isHub: true, sshKind: '', sshHost: '', title: target.title } } };
               }
               if (expr.includes('globalThis.__agyPowertoolsReceive')) {
                 const match = expr.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
                 if (match) replies.push({ id: Number(match[1]), payload: JSON.parse(match[2]) });
                 return { result: { value: true } };
               }
+              const delta = expr.match(/^globalThis\.__agyBetaTranslateDelta\?\.\((.*)\)$/);
+              if (delta) deltas.push(JSON.parse(`[${delta[1]}]`));
               return { result: { value: false } };
             }
             return {};
@@ -3145,6 +3714,7 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
     settingsStore.set({
       betaThinkingTranslate: true,
       betaThinkingEngine: 'ai',
+      betaTranslateTargetLang: 'ja',
       betaComposerPredict: true,
       betaAiModel: `${antId}::claude-3-5-haiku-latest`,
       betaAiTranslateModel: `${antId}::claude-3-5-haiku-latest`,
@@ -3154,12 +3724,13 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
     const trRes = await rpc({
       method: 'beta.translateThinking',
       reqId: 'tr-1',
-      text: 'Check provider store wiring.',
-      targetLang: 'zh-CN'
+      text: 'Check provider store wiring.'
     });
     assert.equal(trRes.ok, true);
     assert.equal(trRes.text, '翻译结果');
     assert.equal(translateCalls.length, 1);
+    assert.equal(translateCalls[0].targetLang, 'ja');
+    assert.deepEqual(capturedClient.deltas, [['tr-1', '翻译'], ['tr-1', '结果', 'append']]);
     assert.deepEqual(translateCalls[0].aiConfig, {
       provider: 'anthropic',
       baseUrl: 'https://api.anthropic.com/v1',

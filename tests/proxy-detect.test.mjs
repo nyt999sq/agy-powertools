@@ -9,6 +9,7 @@ import https from 'node:https';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { checkForUpdates, createUpdateFetcher } from '../lib/updates.mjs';
+import { destroyProxyPools } from '../lib/proxy.mjs';
 import {
   COMMON_PROXY_PORTS,
   DEFAULT_VERIFY_URL,
@@ -141,7 +142,9 @@ test('updates tunnel release metadata and localized notes through Windows and ma
     targets[host].emit('connection', socket);
   }));
   t.after(proxy.close);
+  t.after(destroyProxyPools);
   for (const platform of ['win32', 'darwin']) {
+    destroyProxyPools();
     routes.length = 0;
     const stdout = platform === 'win32'
       ? `    ProxyEnable REG_DWORD 0x1\r\n    ProxyServer REG_SZ 127.0.0.1:${proxy.port}\r\n`

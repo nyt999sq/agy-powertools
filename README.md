@@ -282,6 +282,42 @@ sh ./install.sh
 
 ## 更新日志
 
+### v2.20.0-beta.7
+
+**Beta 专项改进与性能加固**
+- `translate` 全面加固翻译器与流式思考翻译：批量超时回退与全半角混合占位符还原（PR #266）、失败重试风暴防护 / 控制栏 DOM 稳定复用 / 清空缓存同步 LRU（PR #267）、替换模式悬停查看原文（PR #268）、防抖异步原子缓存落盘 / 流式尾部 `useCache: false` 与安全晋升 / 多段免费批量翻译（PR #269，感谢 @GavinYeow123），以及轻量级裸文件名与代码标识符防误翻保护（#270）
+- `beta-ai` 解耦步骤与命令摘要翻译（`betaActivityTranslate`）为独立开关，在手动触发模式或关闭思考过程翻译时依然可独立生效（#271）
+- `proxy` 加固 Keep-Alive HTTPS 代理隧道连接池、按代理作用域隔离的 TLS 会话复用，以及拆分连接与流式读取超时（PR #277，感谢 @Hi-Jiajun）
+- `analytics` 为分析缓存（`db-events-cache.json`、`usage-history-cache.json`）新增分块异步原子写入，支持 Windows 原子重命名重试与优雅退出落盘（PR #278，感谢 @Hi-Jiajun）
+
+**合并 v2.19.8 全部稳定改进**
+- `paste` 支持 1-32 MiB 超大剪贴板纯文本异步落盘并以文件引用形式插入输入框（自动执行 14 天 / 256 MiB 清理），覆盖全部 13 种界面语言（PR #265，感谢 @LeonMinGod）
+- `composer` 修复速率统计与折线图辅助/零输出请求过滤及亚秒级 `xxxms` 首字耗时，修复压缩后残留缓存占比条、超限错误环、1M 上下文 `<0.1%` 显示、对数刻度 `SpeedIcon`、思考 Token 缩进说明及等比缩放 SVG 悬停坐标偏移（PR #260、#261、#262，感谢 @GavinYeow123）
+- `overview` 修复费用折线图压平、年度热力图缩放、未定价与 `__other__` 展示、`yesterday`/`24h` 汇总、失效筛选回退、超 10 万条请求栈溢出及模型枚举回填与兜底 ID；区分周额度 `expired` 与 `unstarted` 状态、新增定向 WAL / 有界同伴手动刷新、对齐概览与健康面板 `recorded`/`retryErrors`/`avgTps` 指标，并在隐藏或切离仪表盘标签页时暂停 15 秒轮询（PR #273、#274、#276、#275，感谢 @GavinYeow123）
+- `session` 将 `telemetry` Token 总量对齐 SQLite `requests`、去重 `errorCount` 并在 `modelTimeMs` 中纳入非流式与检查点耗时，同时按 `mtimeMs:size` 缓存价表与汇率读取（#263，感谢 @GavinYeow123）
+- `accounts` 自动切号在候选查询前后及倒计时执行前复核 `stillDepleted()`，并在单分组场景补充 `active` 回退（PR #259，感谢 @yulong-ge）
+- `sidebar` 加固多标签页后台 `/btw` 侧边对话跟踪的 DOM / Fiber 识别与共享状态提供方清理（#272，感谢 @foreverchen9）
+
+### v2.20.0-beta.6
+
+**Beta 专项修复**
+- `office` 修复本地桌面窗口上报 `sshKind === 'local'` 时在 Office 预览、本地 HTML 预览与提示词增强中被误判为远程 SSH 的问题，并在页面重载后重新探测宿主状态；恢复 Office 预览的原生链接打开、延迟同步与兜底挂载，同时防止点击或悬停非 Office 标签页时误触发预加载（PR #251，感谢 @we1jia）
+- `ui` 修复设置页提示词增强自定义说明文本框上方约 220px 垂直空白（`.pt-enhance-meta { flex: none }`），并为三栏选择器适配 Codex 已保存推理强度保留与未配置模型提示（PR #255，感谢 @nyt999sq）
+
+**合并 v2.19.7 全部稳定改进**
+- `accounts` 自动切号新增触发额度分组筛选（`autoSwitchQuotaGroup`：`any` / `active` / `gemini` / `claude`），完整适配全部 13 种界面语言（#250，感谢 @Ceasers）
+- `quota` 修复额度估算 `segDelta` 抖动/回弹重复计费问题，并加固 `cycleStartMs` 边界裁剪逻辑（#253，感谢 @fanchengliu）
+- `sidebar` 侧栏「运行中」分组支持持续跟踪后台 `/btw` 任务并带节流状态检查与过期清理（#252，感谢 @Ceasers）；Beta AI 轮次运行检测收敛至当前会话，避免后台会话锁住空闲或新建对话（PR #257，感谢 @nyt999sq）
+- `ui` 为输入框额度光环新增低干扰全周长背景轨道，并在窗口可见但失焦时将工作流光节流至约 20fps（#254，感谢 @axunhiro-source）；Windows 直连快捷方式启用 `windowsHide: false`（#256，感谢 @sfgawrgarf）
+- `subagent` 新增 Codex `models_cache.json` 与 `[desktop]` 推理强度兜底读取（15 秒降级 TTL），并同步子智能体工作区实时 `phase` 状态（PR #255，感谢 @nyt999sq）
+
+### v2.20.0-beta.5
+
+**性能优化与 Beta 改进**
+- `office` 消除 Office 离线预览性能瓶颈：将 XLSX 预览与搜索上限约束至前 256 列（避免稀疏 `XFD1000` 工作表导致 82 MB JSON 膨胀），新增 30 秒有界已校验 DOCX 缓存以消除分片时的 O(N^2) 磁盘读取与 SHA-256 重复哈希，单次解压 XLSX ZIP 条目，停止在每 500ms 心跳中重写 380 行样式表，并为原生与 Sidecar 预览新增 175ms 搜索防抖（#245，感谢 @GavinYeow123）
+- `perf` 精选并加固 PR #239 的安全性能优化（感谢 @Hi-Jiajun）：基于字节偏移的增量 `transcript.jsonl` 解析（`fstatSync` 短读保护与 16 MiB 缓存上限）及 64 KB 头部块标题扫描；`p50` / `p90` / `last` 首字延迟（TTFT）分位数、按思考档位隔离缓存异常检测及 TTFT `stateValueSig` 刷新；增量 `'append'` 思考翻译 CDP 差量推送与双路有序免费翻译；带 `ino` / `bigint` 戳记的代理设置缓存；作用域隔离的 30 分钟 `temperature` 负缓存、官方 `api.openai.com` 的 `prompt_cache_key`、意图预测推理 `maxTokens: 1024`，以及通过统一 `#228` 推理强度开关关闭 Gemini 2.5 Flash 思考
+- 合并 `v2.19.6` 全部稳定功能与修复（`平均首字` / `Avg TTFT` 列 PR #234、多设备同步与可选家庭组共享额度池 #237、Windows `agy-node.cmd` 与 `conhost.exe` 修复 PR #240 / #238、后端 / UI / i18n / 自动放行 / 代理修复 PR #241 / #242 / #243、子智能体 MCP 与 Codex 看门狗稳定性 #244 / #247、停靠子智能体浏览器遮挡修复 #248、转录搜索 / 数据库 LRU / 工作区上限 #245，以及 CDP / SSH / 重定向 / 启动器安全加固 #246）
+
 ### v2.20.0-beta.4
 
 **新功能（Beta 预发布）**

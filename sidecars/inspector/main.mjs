@@ -2,13 +2,14 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAppDataDir, listRecentConversations, resolveConversationId, parseSessionData, exportTranscript } from '../../lib/session-parser.mjs';
+import { flushPendingAnalyticsWrites } from '../../lib/analytics.mjs';
 import { startNativeIntegration } from '../../lib/native-host.mjs';
 import { serveRuntime } from '../../lib/runtime-control.mjs';
 import { installationPaths } from '../../lib/lifecycle.mjs';
 import { createSettingsStore, DEFAULT_SETTINGS } from '../../lib/settings.mjs';
 import { createExchangeRateStore } from '../../lib/pricing.mjs';
 import { configureLaunchers, createColdStartRelaunchCoordinator, isRemoteSshEnvironment, manualLaunchCommand, maybePromptPostUpdateRelaunch, recordDebugPortReady, recordProxyReady, resetProxyAutoRelaunchCircuit, scheduleRelaunchWithDebugPort, verifyRelaunchStarted } from '../../lib/launcher.mjs';
-import { checkProxyPortOpen, inspectProxyRuntime } from '../../lib/proxy.mjs';
+import { checkProxyPortOpen, destroyProxyPools, inspectProxyRuntime } from '../../lib/proxy.mjs';
 import { startSidecarWebUi } from '../../lib/sidecar-ui.mjs';
 import { createLocalHtmlPreviewStore } from '../../lib/local-html-preview.mjs';
 import { checkForUpdates } from '../../lib/updates.mjs';
@@ -182,6 +183,7 @@ if (isDirectRun) {
       const prev = settings.get();
       const nextPatch = patch && typeof patch === 'object' && !Array.isArray(patch) ? { ...patch } : patch;
       if (
+        Object.hasOwn(DEFAULT_SETTINGS, 'betaSidebarTitleTranslateSince') &&
         nextPatch &&
         nextPatch.betaSidebarTitleTranslate === true &&
         !prev.betaSidebarTitleTranslate &&
@@ -208,6 +210,27 @@ if (isDirectRun) {
     isOfficePreviewEnabled: () => !remoteSsh && Boolean(settings.get().enabled && settings.get().officePreview)
   }).catch(() => async () => {});
   sidecarOrigin = closeWebUi.origin || '';
-  const close = await serveRuntime({ directory: join(paths.data, 'runtime'), version, stop, health: stop.health });
-  for (const event of ['SIGINT', 'SIGTERM']) process.on(event, async () => { await stop(); await closeWebUi(); await close(); process.exit(0); });
+  const stopWithFlush = async opts => {
+    try {
+      await stop(opts);
+    } finally {
+      destroyProxyPools();
+      await flushPendingAnalyticsWrites({ timeoutMs: 2000 });
+    }
+  };
+  const close = await serveRuntime({ directory: join(paths.data, 'runtime'), version, stop: stopWithFlush, health: stop.health });
+  let shuttingDown = false;
+  for (const event of ['SIGINT', 'SIGTERM']) {
+    process.on(event, async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      try {
+        await stopWithFlush();
+        await closeWebUi();
+        await close();
+      } finally {
+        process.exit(0);
+      }
+    });
+  }
 }

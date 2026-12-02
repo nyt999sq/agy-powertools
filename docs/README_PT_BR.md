@@ -224,6 +224,42 @@ Cada opção entra em vigor imediatamente em **Powertools -> Configurações** e
 
 ## Registro de alterações
 
+### v2.20.0-beta.7
+
+**Melhorias Beta e reforço de desempenho**
+- `translate` Reforça o tradutor e a tradução de pensamento em streaming: fallback de timeout em lote e restauração de marcadores mistos de largura total/meia (PR #266), proteção contra tempestade de novas tentativas / estabilidade DOM da barra de controle / sincronização LRU ao limpar cache (PR #267), texto original ao passar o mouse no modo substituição (PR #268), gravação atômica assíncrona com debounce / cauda de streaming `useCache: false` com promoção segura / agrupamento gratuito multiparágrafo (PR #269, obrigado a @GavinYeow123) e proteção leve de nomes de arquivos simples e identificadores de código (#270)
+- `beta-ai` Desacopla a tradução de resumos de etapas e comandos (`betaActivityTranslate`) em um interruptor independente que funciona no modo manual e mesmo com a tradução de pensamento desativada (#271)
+- `proxy` Reforça o pool de túneis proxy HTTPS Keep-Alive, a reutilização de sessões TLS isolada por proxy e a separação de timeouts de conexão e stream (PR #277, obrigado a @Hi-Jiajun)
+- `analytics` Adiciona gravações atômicas assíncronas em blocos para os caches de análise (`db-events-cache.json`, `usage-history-cache.json`) com novas tentativas de renomeação no Windows e descarga segura no encerramento (PR #278, obrigado a @Hi-Jiajun)
+
+**Inclui todas as melhorias estáveis da v2.19.8**
+- `paste` Suporta colagem de texto simples grande (1-32 MiB) salvo de forma assíncrona como referência de arquivo local com limpeza automática (14 dias / 256 MiB) nos 13 idiomas da interface (PR #265, obrigado a @LeonMinGod)
+- `composer` Corrige filtragem de velocidade/telemetria e TTFT abaixo de 1 s em `xxxms`, barras de cache obsoletas anteriores à compactação, anel de erro completo ao exceder a capacidade, `<0.1%` em janelas de 1M, `SpeedIcon` logarítmico, tokens de raciocínio recuados com explicação em 13 idiomas e coordenadas de hover em SVGs com letterbox (PRs #260, #261, #262, obrigado a @GavinYeow123)
+- `overview` Corrige gráficos e filtros da Visão geral, estouro de pilha acima de 100k requisições, proteção contra tradução de apelidos e fallbacks de modelo/ID; separa estados semanais `expired` e `unstarted`, adiciona atualização manual direcionada de WAL/pares de pasta, alinha `recorded`/`retryErrors`/`avgTps` entre Visão geral e Saúde e pausa a sondagem do painel a cada 15 s quando oculto ou em outras abas (PRs #273, #274, #276, #275, obrigado a @GavinYeow123)
+- `session` Alinha totais de tokens de `telemetry` com SQLite `requests`, remove duplicatas em `errorCount`, inclui durações sem streaming/checkpoints em `modelTimeMs` e mantém cache de preços/câmbio por `mtimeMs:size` (#263, obrigado a @GavinYeow123)
+- `accounts` Revalida `stillDepleted()` antes/depois da busca de candidatos e antes de executar a contagem regressiva da troca automática, com fallback `active` para grupo único (PR #259, obrigado a @yulong-ge)
+- `sidebar` Reforça o reconhecimento DOM/fiber no acompanhamento de perguntas secundárias `/btw` em múltiplas abas e a limpeza de provedores compartilhados (#272, obrigado a @foreverchen9)
+
+### v2.20.0-beta.6
+
+**Correções específicas do Beta**
+- `office` Corrige janelas locais de desktop que reportam `sshKind === 'local'` sendo classificadas incorretamente como SSH remoto na Visualização do Office, na Visualização de HTML local e no Aprimoramento de prompt, e refaz a sondagem do host após recarregar a página; restaura a abertura nativa de links, a sincronização atrasada e a montagem de fallback da Visualização do Office, evitando carregamentos prematuros ao clicar ou passar o mouse em abas que não são do Office (PR #251, obrigado a @we1jia)
+- `ui` Corrige cerca de 220px de espaço vertical em branco acima da área de instruções personalizadas do Aprimorador de prompt em Configurações (`.pt-enhance-meta { flex: none }`) e adapta a preservação do esforço salvo do Codex e o aviso de modelo não configurado para o seletor de 3 colunas (PR #255, obrigado a @nyt999sq)
+
+**Inclui todas as melhorias estáveis da v2.19.7**
+- `accounts` Adiciona filtro de grupo de cota para acionar a troca automática (`autoSwitchQuotaGroup`: `any` / `active` / `gemini` / `claude`) localizado nos 13 idiomas da interface (#250, obrigado a @Ceasers)
+- `quota` Corrige contagem dupla por oscilação/jitter em `segDelta` na estimativa de cota e reforça o recorte de limites de `cycleStartMs` (#253, obrigado a @fanchengliu)
+- `sidebar` Mantém o acompanhamento persistente de tarefas `/btw` em segundo plano no grupo Em execução da barra lateral com verificações de status limitadas e expiração (#252, obrigado a @Ceasers); restringe a verificação de turno da Beta AI à conversa atual para que sessões em segundo plano não bloqueiem chats ociosos ou novos (PR #257, obrigado a @nyt999sq)
+- `ui` Adiciona uma trilha de fundo sutil em todo o perímetro do halo de cota do compositor e limita o feixe de atividade a cerca de 20fps quando a janela está visível sem foco (#254, obrigado a @axunhiro-source); inicia atalhos diretos do Windows com `windowsHide: false` (#256, obrigado a @sfgawrgarf)
+- `subagent` Adiciona fallbacks do Codex para `models_cache.json` e esforço `[desktop]` com TTL degradado de 15s, e sincroniza atualizações ao vivo de `phase` no workspace de subagentes (PR #255, obrigado a @nyt999sq)
+
+### v2.20.0-beta.5
+
+**Desempenho e refinamentos Beta**
+- `office` Elimina gargalos da visualização offline do Office: limita a visualização e busca de XLSX às primeiras 256 colunas (evitando explosão de JSON de 82 MB em planilhas esparsas `XFD1000`), adiciona um cache limitado de 30 s para DOCX validados eliminando leituras de disco O(N^2) e recalcular hashes SHA-256 entre blocos, descompacta entradas ZIP de XLSX em uma única passagem, interrompe a reescrita da folha de estilos de 380 linhas a cada pulso de 500 ms e adiciona debounce de busca de 175 ms nas visualizações nativa e Sidecar (#245, obrigado a @GavinYeow123)
+- `perf` Seleciona e reforça otimizações seguras da PR #239 (obrigado a @Hi-Jiajun): análise incremental de `transcript.jsonl` por deslocamento de bytes (proteção `fstatSync` contra leitura parcial + limite de cache de 16 MiB) e varredura de títulos no bloco inicial de 64 KB; percentis de TTFT `p50`/`p90`/`last`, separação de anomalias de cache por nível de raciocínio e atualização de `stateValueSig` do TTFT; deltas CDP incrementais `'append'` na tradução do pensamento e tradução gratuita ordenada em 2 vias; cache de configurações de proxy marcado com `ino`/`bigint`; cache negativo de `temperature` com escopo de 30 minutos, `prompt_cache_key` oficial de `api.openai.com`, `maxTokens: 1024` de raciocínio na previsão de intenção e desativação do pensamento do Gemini 2.5 Flash via esforço de raciocínio unificado `#228`
+- Inclui todos os recursos estáveis e correções da `v2.19.6` (coluna `TTFT médio` / `Avg TTFT` PR #234, sincronização multidispositivo e pool de cota compartilhada opcional para grupo familiar #237, correções de `agy-node.cmd` e `conhost.exe` no Windows PR #240 / #238, correções de backend/UI/i18n/aprovação automática/proxy PR #241/#242/#243, confiabilidade de MCP de subagentes e watchdog do Codex #244/#247, oclusão do navegador sobre painel de subagentes acoplado #248, limites de busca em transcrições/cache LRU do BD/workspace #245 e endurecimento de segurança de CDP/SSH/redirecionamentos/inicializador #246)
+
 ### v2.20.0-beta.4
 
 **Novidades (Pré-lançamento Beta)**

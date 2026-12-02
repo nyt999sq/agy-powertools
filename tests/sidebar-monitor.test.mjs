@@ -731,6 +731,300 @@ test('native-client runningConversations aggregates active top-level chats, suba
   assert.equal(unsubscribed, true);
 });
 
+function createBackgroundSideQuestionFixture(probeService, {
+  sideQuestionProps = { isSideQuestion: true, parentCascadeId: 'chat-a' },
+  sideQuestionDom = false
+} = {}) {
+  const { document } = createMiniDom();
+  const location = { pathname: '/c/chat-a' };
+  const summaries = {
+    'chat-a': { status: 1, summary: 'Conversation A' },
+    'chat-b': { status: 1, summary: 'Conversation B' }
+  };
+  const state = { trajectorySummaries: { summaries } };
+  const reduxSubscribers = new Set();
+  const reduxStore = {
+    getState: () => state,
+    dispatch() { assert.fail('Probe updates must not dispatch Redux actions'); },
+    subscribe(listener) {
+      reduxSubscribers.add(listener);
+      return () => reduxSubscribers.delete(listener);
+    }
+  };
+  const providerFiber = { tag: 10, memoizedProps: { value: { store: reduxStore } } };
+  if (probeService) {
+    providerFiber.return = { tag: 10, memoizedProps: { value: { forkConversation() {}, ...probeService } } };
+  }
+  const mainInput = { '__reactFiber$root': providerFiber };
+  let snapshot = { conversationId: 'sq-1', status: 2 };
+  const agentStateProvider = {
+    getState() {
+      if (!snapshot) throw new Error('Provider disposed');
+      return snapshot;
+    }
+  };
+  const sideInput = {
+    closest: selector => sideQuestionDom && selector === '[data-testid="side-question-tab-conversation"]' ? {} : null,
+    '__reactFiber$sq': {
+      memoizedProps: { conversationId: 'sq-1', ...sideQuestionProps },
+      return: {
+        tag: 10,
+        memoizedProps: {
+          value: {
+            getAgentStates() {},
+            peek: id => id === 'sq-1' ? agentStateProvider : null
+          }
+        },
+        return: providerFiber
+      }
+    }
+  };
+  const siblingInput = {
+    '__reactFiber$sq2': {
+      memoizedProps: { isSideQuestion: true, conversationId: 'sq-2', parentCascadeId: 'chat-a', agentStateProvider },
+      return: providerFiber
+    }
+  };
+  let focusedSideInput = sideInput;
+  const querySelector = document.querySelector;
+  document.querySelector = selector => selector.includes('Message input') ? mainInput : querySelector(selector);
+  const querySelectorAll = document.querySelectorAll;
+  document.querySelectorAll = selector => selector.includes('agent-input-box')
+    ? [mainInput, ...(location.pathname === '/c/chat-a' ? [focusedSideInput] : [])]
+    : querySelectorAll(selector);
+  let now = 10000;
+  let timerId = 0;
+  const timers = new Map();
+  let subscribeToMonitor;
+  const context = vm.createContext({
+    document,
+    location,
+    Date: class extends Date { static now() { return now; } },
+    setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
+    clearTimeout: id => timers.delete(id),
+    React: {
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useSyncExternalStore(subscribe, getSnapshot) {
+        subscribeToMonitor = subscribe;
+        return getSnapshot();
+      }
+    }
+  });
+  vm.runInContext(clientSrc, context);
+  vm.runInContext(monitorSrc, context);
+  const adapter = context.__agyNativeAdapter;
+  const monitor = context.__agySidebarMonitor({
+    document,
+    adapter,
+    options: () => ({ enabled: true, sidebarRunningGroup: true }),
+    currentId: () => location.pathname.split('/').at(-1)
+  });
+  monitor.sync(true);
+  return {
+    adapter, monitor, state, summaries, timers,
+    setProviderStatus(status) { snapshot = status == null ? null : { conversationId: 'sq-1', status }; },
+    focusIdleSibling(conversationId = 'sq-2') {
+      focusedSideInput = siblingInput;
+      snapshot = { conversationId, status: 1 };
+    },
+    switchTo(id) { location.pathname = `/c/${id}`; },
+    advance(ms) { now += ms; },
+    notifyRedux() { for (const listener of reduxSubscribers) listener(); },
+    watchGroup(listener) { return subscribeToMonitor(listener); },
+    flushTimers() {
+      for (const [id, callback] of timers) {
+        timers.delete(id);
+        callback();
+      }
+    }
+  };
+}
+
+function assertSideQuestionVisible({ adapter, monitor }, isCurrent, status = 'running') {
+  const items = adapter.runningConversations();
+  assert.deepEqual(Array.from(items, item => item.id), ['chat-a']);
+  assert.equal(items[0].activeSubagents, 1);
+  assert.equal(items[0].isCurrent, isCurrent);
+  assert.equal(items[0].status, status);
+  assert.deepEqual([...adapter.runningConversationIds()].sort(), ['chat-a', 'sq-1']);
+  assert.deepEqual(Array.from(adapter.subagents('chat-a'), sub => [sub.id, sub.parentId]), [['sq-1', 'chat-a']]);
+  const nodes = collectNodes(monitor.RunningGroup());
+  const rows = nodes.filter(node => node.props?.['data-testid'] === 'agy-sidebar-running-item');
+  assert.deepEqual(rows.map(row => row.props['data-conversation-id']), ['chat-a']);
+  assert.equal(rows[0].props['data-status'], status);
+  const badge = status === 'running' ? 'subagents' : status;
+  assert.ok(nodes.some(node => node.props?.['data-testid'] === `agy-run-badge-${badge}`));
+}
+
+function assertSideQuestionPruned({ adapter, monitor }) {
+  assert.equal(adapter.runningConversations().length, 0);
+  assert.equal(adapter.runningConversationIds().length, 0);
+  assert.equal(adapter.subagents('chat-a').filter(sub => sub.status === 'running' || sub.status === 'stopping').length, 0);
+  assert.equal(monitor.RunningGroup(), null);
+}
+
+test('Issue #272: side-question composers stay tracked after focusing an idle sibling tab', async t => {
+  for (const [label, sideQuestionProps, sideQuestionDom] of [
+    ['DOM marker', { parentConversationId: 'chat-a' }, true],
+    ['fiber parentCascadeId', { parentCascadeId: 'chat-a' }, false],
+    ['fiber baseTrajectoryIdentifier', { value: { baseTrajectoryIdentifier: { identifier: { value: 'chat-a' } } } }, false]
+  ]) {
+    await t.test(label, () => {
+      const fixture = createBackgroundSideQuestionFixture(undefined, { sideQuestionProps, sideQuestionDom });
+      assertSideQuestionVisible(fixture, true);
+      fixture.focusIdleSibling();
+      assertSideQuestionVisible(fixture, true);
+    });
+  }
+});
+
+test('Issue #272: an idle shared provider without a conversation ID keeps the background question tracked', () => {
+  const fixture = createBackgroundSideQuestionFixture();
+  fixture.focusIdleSibling('');
+  assertSideQuestionVisible(fixture, true);
+  fixture.setProviderStatus(1);
+  assertSideQuestionPruned(fixture);
+});
+
+test('Issue #252: unlinked Redux summary keeps the background /btw under its parent until idle', () => {
+  const fixture = createBackgroundSideQuestionFixture();
+  fixture.summaries['sq-1'] = { status: 2 };
+  assertSideQuestionVisible(fixture, true);
+  fixture.switchTo('chat-b');
+  assertSideQuestionVisible(fixture, false);
+  fixture.summaries['sq-1'] = { status: 4, waitingSteps: [{ stepIndex: 3 }] };
+  assertSideQuestionVisible(fixture, false, 'waiting');
+  fixture.summaries['sq-1'] = { status: 1, terminationReason: 2 };
+  fixture.notifyRedux();
+  fixture.flushTimers();
+  assertSideQuestionPruned(fixture);
+  delete fixture.summaries['sq-1'];
+  assertSideQuestionPruned(fixture);
+});
+
+test('Issue #252: detached provider and Redux side-question history can each end a background /btw', async t => {
+  await t.test('provider becomes idle', () => {
+    const fixture = createBackgroundSideQuestionFixture();
+    fixture.switchTo('chat-b');
+    assertSideQuestionVisible(fixture, false);
+    fixture.setProviderStatus(1);
+    assertSideQuestionPruned(fixture);
+    fixture.setProviderStatus(2);
+    assertSideQuestionPruned(fixture);
+  });
+  await t.test('Redux history records an error for the detached question', () => {
+    const fixture = createBackgroundSideQuestionFixture();
+    fixture.switchTo('chat-b');
+    fixture.state.sideQuestion = {
+      states: { 'chat-a': { cascadeId: 'sq-other', history: [null, { cascadeId: 'sq-1', status: 3 }] } }
+    };
+    assertSideQuestionVisible(fixture, false, 'stopping');
+    fixture.state.sideQuestion.states['chat-a'].history[1] = { cascadeId: 'sq-1', error: 'Side question failed' };
+    assertSideQuestionPruned(fixture);
+  });
+});
+
+test('Issue #252: throttled native probes keep detached /btw visible and refresh RunningGroup when it finishes', async () => {
+  const requests = [];
+  const fixture = createBackgroundSideQuestionFixture({
+    getCascadeTrajectory({ cascadeId }) {
+      return new Promise(resolve => requests.push({ cascadeId, resolve }));
+    }
+  });
+  assertSideQuestionVisible(fixture, true);
+  fixture.switchTo('chat-b');
+  fixture.setProviderStatus(null);
+  assertSideQuestionVisible(fixture, false);
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.map(request => request.cascadeId), ['sq-1']);
+  requests[0].resolve({ trajectory: { steps: [] }, status: 2 });
+  await new Promise(setImmediate);
+  fixture.advance(3999);
+  assertSideQuestionVisible(fixture, false);
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 1);
+
+  let revisions = 0;
+  const unwatch = fixture.watchGroup(() => { revisions++; });
+  fixture.advance(1);
+  assertSideQuestionVisible(fixture, false);
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 2);
+  requests[1].resolve({ trajectory: { steps: [] }, status: 1 });
+  await new Promise(setImmediate);
+  assert.equal(fixture.timers.size, 1);
+  fixture.flushTimers();
+  assert.equal(revisions, 1);
+  assertSideQuestionPruned(fixture);
+  unwatch();
+});
+
+test('Issue #252: a frozen provider expires without a probe service', () => {
+  const fixture = createBackgroundSideQuestionFixture();
+  fixture.switchTo('chat-b');
+  fixture.advance(59999);
+  assertSideQuestionVisible(fixture, false);
+  fixture.advance(1);
+  assertSideQuestionPruned(fixture);
+});
+
+test('Issue #252: an idle mounted /btw is cleared before switching from its parent', () => {
+  const fixture = createBackgroundSideQuestionFixture();
+  assertSideQuestionVisible(fixture, true);
+  fixture.setProviderStatus(1);
+  assertSideQuestionPruned(fixture);
+  fixture.switchTo('chat-b');
+  fixture.setProviderStatus(2);
+  assertSideQuestionPruned(fixture);
+});
+
+test('Issue #252: subagents recognize both side-question parent fields without a mounted composer', () => {
+  const fixture = createBackgroundSideQuestionFixture();
+  fixture.setProviderStatus(1);
+  fixture.switchTo('chat-b');
+  fixture.summaries['sq-1'] = { status: 1 };
+  fixture.summaries['parent-id'] = { status: 2, trajectoryMetadata: { parentCascadeId: 'chat-a' } };
+  fixture.summaries['base-id'] = { status: 3, baseTrajectoryIdentifier: { identifier: { case: 'cascadeId', value: 'chat-a' } } };
+  const subs = fixture.adapter.subagents('chat-a');
+  assert.deepEqual(Array.from(subs, ({ id, parentId, status }) => [id, parentId, status]), [
+    ['base-id', 'chat-a', 'stopping'],
+    ['parent-id', 'chat-a', 'running']
+  ]);
+  assert.deepEqual([...fixture.adapter.runningConversationIds()].sort(), ['base-id', 'chat-a', 'parent-id']);
+});
+
+test('Issue #252: a stale probe cannot clear a remounted /btw or restore tracking after dispose', async () => {
+  const requests = [];
+  const fixture = createBackgroundSideQuestionFixture({
+    getCascadeTrajectorySummary: () => new Promise(resolve => requests.push(resolve))
+  });
+  fixture.switchTo('chat-b');
+  assertSideQuestionVisible(fixture, false);
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 1);
+  fixture.switchTo('chat-a');
+  assertSideQuestionVisible(fixture, true);
+  requests[0]({ summary: { status: 1 } });
+  await new Promise(setImmediate);
+  assert.equal(fixture.timers.size, 0);
+  fixture.switchTo('chat-b');
+  assertSideQuestionVisible(fixture, false);
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 1);
+  fixture.advance(4000);
+  assertSideQuestionVisible(fixture, false);
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 2);
+  fixture.adapter.dispose();
+  requests[1]({ summary: { status: 3 } });
+  await new Promise(setImmediate);
+  assert.equal(fixture.timers.size, 0);
+  assertSideQuestionPruned(fixture);
+  fixture.switchTo('chat-a');
+  assertSideQuestionPruned(fixture);
+  fixture.monitor.dispose();
+});
+
 test('sidebar monitor decorates running rows with flowing beam, hides only 4-dot spinner without touching More options, and cleans up on dispose', () => {
   const { document, makeEl, body, documentElement } = createMiniDom();
   const makeSidebarRow = (cid, title, spinnerType) => {
@@ -1530,6 +1824,66 @@ test('sidebar monitor supports drag-resizing, keyboard resizing, Home/double-cli
   nodes = collectNodes(mon2.RunningGroup());
   assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list').props.style.maxHeight, '212px');
   assert.equal(storage.has('agy-powertools:sidebar-running-group-height'), false);
+
+  // Window blur mid-drag must restore body cursor/userSelect, release pointer capture, and detach listeners
+  const blurBefore = winListeners.get('blur')?.size || 0;
+  const keydownBefore = winListeners.get('keydown')?.size || 0;
+  const capturedPointers = new Set();
+  handleNode = collectNodes(mon2.RunningGroup()).find(n => n.props?.['data-testid'] === 'agy-sidebar-running-resize');
+  handleNode.props.onPointerDown({
+    button: 0,
+    pointerId: 7,
+    clientY: 200,
+    preventDefault() {},
+    stopPropagation() {},
+    currentTarget: {
+      setPointerCapture: id => capturedPointers.add(id),
+      hasPointerCapture: id => capturedPointers.has(id),
+      releasePointerCapture: id => capturedPointers.delete(id),
+      parentElement: { querySelector: () => ({ getBoundingClientRect: () => ({ height: 212 }) }) }
+    }
+  });
+  assert.equal(capturedPointers.has(7), true);
+  assert.equal(document.body.style.cursor, 'row-resize');
+  assert.equal(document.body.style.userSelect, 'none');
+  win.emit('pointermove', { clientY: 260 });
+  win.emit('blur', {});
+  assert.equal(capturedPointers.has(7), false);
+  assert.equal(document.body.style.cursor, '');
+  assert.equal(document.body.style.userSelect, '');
+  assert.equal(winListeners.get('pointermove')?.size || 0, 0);
+  assert.equal(winListeners.get('blur')?.size || 0, blurBefore);
+  assert.equal(storage.get('agy-powertools:sidebar-running-group-height'), '272');
+
+  // Escape mid-drag reverts to prevMaxHeight (even when rendered list height is smaller) without persisting
+  const heightBeforeEsc = storage.get('agy-powertools:sidebar-running-group-height');
+  let escStorageWrites = 0;
+  const origSetItem = context.localStorage.setItem;
+  const origRemoveItem = context.localStorage.removeItem;
+  context.localStorage.setItem = (...args) => { escStorageWrites++; return origSetItem(...args); };
+  context.localStorage.removeItem = (...args) => { escStorageWrites++; return origRemoveItem(...args); };
+  handleNode = collectNodes(mon2.RunningGroup()).find(n => n.props?.['data-testid'] === 'agy-sidebar-running-resize');
+  handleNode.props.onPointerDown({
+    button: 0,
+    clientY: 200,
+    preventDefault() {},
+    stopPropagation() {},
+    currentTarget: { parentElement: { querySelector: () => ({ getBoundingClientRect: () => ({ height: 120 }) }) } }
+  });
+  win.emit('pointermove', { clientY: 360 });
+  nodes = collectNodes(mon2.RunningGroup());
+  assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list').props.style.maxHeight, '280px');
+  win.emit('keydown', { key: 'Escape', preventDefault() {} });
+  context.localStorage.setItem = origSetItem;
+  context.localStorage.removeItem = origRemoveItem;
+  nodes = collectNodes(mon2.RunningGroup());
+  assert.equal(nodes.find(n => n.props?.['data-testid'] === 'agy-sidebar-running-list').props.style.maxHeight, '272px');
+  assert.equal(document.body.style.cursor, '');
+  assert.equal(document.body.style.userSelect, '');
+  assert.equal(storage.get('agy-powertools:sidebar-running-group-height'), heightBeforeEsc);
+  assert.equal(escStorageWrites, 0);
+  assert.equal(winListeners.get('keydown')?.size || 0, keydownBefore);
+  assert.equal(winListeners.get('pointermove')?.size || 0, 0);
   mon2.dispose();
 });
 

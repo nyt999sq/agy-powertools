@@ -24,6 +24,8 @@ import {
   scheduleRelaunchWithDebugPort,
   verifyRelaunchStarted,
   isRemoteSshEnvironment,
+  MAC_DIRECT_LAUNCHER_BUNDLE_ID,
+  MAC_DIRECT_LAUNCHER_NAME,
   resolveLocalFilePath,
   resolveVerifiedLocalFilePath,
   isWindowsRunnableFile,
@@ -83,6 +85,7 @@ test('macOS removes legacy duplicate launcher app, auto-relaunches with circuit 
     const legacyApp = join(home, 'Applications', 'Antigravity (Powertools).app');
     mkdirSync(join(legacyApp, 'Contents', 'MacOS'), { recursive: true });
     writeFileSync(join(legacyApp, 'Contents', 'MacOS', 'launcher'), '#!/bin/sh\n', 'utf8');
+    writeFileSync(join(legacyApp, 'Contents', 'Info.plist'), `<key>CFBundleIdentifier</key><string>${MAC_DIRECT_LAUNCHER_BUNDLE_ID}</string>`);
 
     // configureLaunchers on macOS no longer creates a duplicate .app and cleans up legacy ones
     const res = configureLaunchers({ home, dataDir, platform: 'darwin', sandbox: true });
@@ -137,6 +140,107 @@ test('macOS removes legacy duplicate launcher app, auto-relaunches with circuit 
     const recovered = maybeAutoRelaunchMac({ dataDir, home, platform: 'darwin', env: { ...baseEnv, ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5004' }, enabled: true, macAutoRelaunch: true, now: now + 390_000, relaunch: fakeRelaunch });
     assert.equal(recovered.relaunched, true);
     assert.equal(launches, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('macOS configure and restore only remove owned launcher bundles directly in Applications', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-launcher-ownership-'));
+  try {
+    for (const operation of [configureLaunchers, restoreLaunchers]) {
+      const home = join(root, operation.name);
+      const dataDir = join(home, 'data');
+      const apps = join(home, 'Applications');
+      const owned = join(apps, MAC_DIRECT_LAUNCHER_NAME);
+      const outside = join(home, 'Documents', MAC_DIRECT_LAUNCHER_NAME);
+      const nested = join(apps, 'backups', MAC_DIRECT_LAUNCHER_NAME);
+      const otherApp = join(apps, 'Other.app');
+      const directory = join(home, 'Documents', 'files');
+      const linkedDir = join(apps, 'linked');
+      for (const path of [owned, outside, nested, otherApp]) {
+        mkdirSync(join(path, 'Contents', 'Resources'), { recursive: true });
+        writeFileSync(join(path, 'Contents', 'Resources', '.agy-powertools-launcher'), MAC_DIRECT_LAUNCHER_BUNDLE_ID);
+      }
+      mkdirSync(directory);
+      symlinkSync(join(home, 'Documents'), linkedDir, 'junction');
+      mkdirSync(dataDir);
+      const stateFile = join(dataDir, 'launcher-state.json');
+      const survivors = [outside, nested, otherApp, directory, linkedDir, join(linkedDir, MAC_DIRECT_LAUNCHER_NAME)];
+      const writeState = () => writeFileSync(stateFile, JSON.stringify({ macApps: [null, 42, ...survivors], macDirectLauncherAppPath: outside }));
+      const run = () => (operation({ home, dataDir, platform: 'darwin', sandbox: true }));
+      writeState();
+      const result = run();
+      assert.deepEqual(result.removedLegacyMacApps ?? result.restored, [owned]);
+      assert.equal(existsSync(owned), false);
+      for (const path of survivors) assert.equal(existsSync(path), true, path);
+
+      writeState();
+      symlinkSync(outside, owned, 'junction');
+      const linked = run();
+      assert.deepEqual(linked.removedLegacyMacApps ?? linked.restored, []);
+      assert.equal(existsSync(owned), true);
+      assert.equal(existsSync(outside), true);
+
+      rmSync(owned, { recursive: true });
+      mkdirSync(owned);
+      writeState();
+      const unowned = run();
+      assert.deepEqual(unowned.removedLegacyMacApps ?? unowned.restored, []);
+      assert.equal(existsSync(owned), true);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows default open blocks runnable paths with trailing dots, spaces and NTFS streams', async () => {
+  const paths = ['file.exe.', 'file.BAT ', 'file.cmd. .', 'file.exe::$DATA', 'document.txt:stream', 'document.txt:stream:$DATA'];
+  for (const path of paths) {
+    assert.equal(isWindowsRunnableFile(`C:/Folder/${path}`), true, path);
+    await assert.rejects(() => openLocalFile(`file:///C:/Folder/${encodeURIComponent(path)}`, {
+      platform: 'win32',
+      exists: () => true,
+      stat: () => ({ isDirectory: () => false }),
+      spawnProcess() { assert.fail('must not spawn'); }
+    }), /可能直接执行/);
+  }
+  for (const path of ['C:/Folder/document.txt', 'C:/Folder/document.txt. ', 'C:document.txt', '\\\\?\\C:\\Folder\\document.txt']) {
+    assert.equal(isWindowsRunnableFile(path), false, path);
+  }
+});
+
+test('Windows batch editor quotes both paths and preserves the argument through cmd.exe', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-editor-spaces-'));
+  try {
+    const bin = join(root, 'Editor Bin');
+    const file = join(root, 'Target File.txt');
+    mkdirSync(bin);
+    writeFileSync(file, '');
+    for (const ext of ['cmd', 'bat']) {
+      const editor = join(bin, `code.${ext}`);
+      const received = join(bin, 'received.txt');
+      writeFileSync(editor, '@echo off\r\n> "%~dp0received.txt" echo(%~1\r\n');
+      let calls = 0;
+      await openFileWithApp(pathToFileURL(file).href, 'vscode', {
+        home: root, platform: 'win32', env: { ...process.env, PATH: bin },
+        exists: path => path === editor || path === file,
+        spawnProcess(command, args, options) {
+          calls += 1;
+          assert.deepEqual(args, ['/d', '/s', '/c', `""${editor}" "${file}""`]);
+          assert.equal(options.windowsVerbatimArguments, true);
+          if (process.platform === 'win32') {
+            const child = spawnSync(command, args, { ...options, detached: false });
+            assert.ifError(child.error);
+            assert.equal(child.status, 0);
+            assert.equal(readFileSync(received, 'utf8').trim(), file);
+          }
+        }
+      });
+      assert.equal(calls, 1);
+      rmSync(editor);
+      rmSync(received, { force: true });
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
